@@ -4,48 +4,93 @@ The official plugin catalog of [ferrixd](https://github.com/ferrixd/ferrixd),
 and the plugins the project maintains.
 
 - **[CATALOG.md](CATALOG.md)**: every listed plugin, official and community,
-  with its grants and an example configuration
+  with its grants, its settings and an example configuration
 - **[Add your plugin](catalog/README.md)**: one TOML file and a pull request
 - **[Develop a plugin](https://ferrixd.github.io/ferrixd/guide/plugin-development)**:
-  the guide, with a project template and the SDK
+  the guide, with a project template and the SDK. The plugins here use it, too.
+
+## The plugins
+
+| Module | What it does | Grants |
+| --- | --- | --- |
+| [`10-antiflood`](CATALOG.md#antiflood) | Blocks floods and repeated messages, warns once, kicks who goes on. Operators and bots are exempt | `send_notice`, `kick` |
+| [`20-linkguard`](CATALOG.md#linkguard) | Links only from people with an account; allowed domains are open to everyone, with their subdomains | none |
+| [`30-greeter`](CATALOG.md#greeter) | A notice at the first visit, once per account or nick. Only checksums are stored | `send_notice` |
+| [`40-karma`](CATALOG.md#karma) | `nick++` and `nick--` for people who are there, not for oneself, with a waiting time. `!karma [nick\|top]` | `send_message` |
+| [`50-seen`](CATALOG.md#seen) | `!seen <nick>` tells when, how and where, never what was said. Quiet about `+s` and `+p` channels and those in `hide_channels` | `send_message` |
+| [`60-chanbot`](CATALOG.md#chanbot) | A bot keeps channels open that ferrixd would remove when empty, and comes back when it is missing. Gives `+o` to accounts and restores `+I` masks after a restart. Only trusted accounts, operators and bots change topic, modes and `+o` or rename a channel, and nobody but the bot creates one | `bot`, `mode` |
+
+They speak English; `language = "de"` makes them speak German, and
+`text_<key>` replaces a single text. The catalog lists the keys of each plugin.
+
+## Installing
+
+1. Download `<module>.wasm` and `<module>.plugin.toml` from the
+   [latest release](https://github.com/ferrixd/ferrixd-plugins/releases/latest)
+   into the folder that `[plugins] dir` names in `ferrixd.toml`. The manifest
+   holds the checksum of the module; ferrixd refuses one that does not match.
+2. Copy the example configuration from the [catalog](CATALOG.md) and adapt it.
+3. Restart ferrixd. It loads plugins only when it starts.
+4. `ferrixd ctl plugins` shows calls, blocked messages and crashes (*traps*) of
+   each plugin.
 
 ```sh
-python3 scripts/catalog.py --write    # check catalog/*.toml, update CATALOG.md
-python3 scripts/test_catalog.py
+gh attestation verify 20-linkguard.wasm --repo ferrixd/ferrixd-plugins   # built here?
+```
+
+**Order.** Plugins run in the order of their file names, hence the numbers. If
+you rename a module, use the new name in the manifest and in `[plugins.*]`.
+
+**Answers.** `karma` and `seen` answer at the next timer tick, so they need
+`[plugins] tick_secs = 1`. ferrixd carries out what a plugin wants before it
+delivers the message that led to it: an immediate answer would stand above the
+question.
+
+**Taking grants away** works without a restart: remove them from
+`[plugins.grants]` and `REHASH`, or use
+`ferrixd ctl plugin revoke <plugin> <grant>`. To remove a plugin, delete its two
+files and restart.
+
+**State.** What a plugin stores is in `<plugin>.kv` in `[plugins] state_dir`,
+one entry per line, in Base64. Change it only while ferrixd is stopped: plugins
+keep it in memory as well.
+
+## Building
+
+```sh
+./build.sh                              # in a Rust container, into dist/
+OUT=/etc/ferrixd/plugins ./build.sh     # the same, into the server's folder
+```
+
+or without Docker:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --release --workspace --target wasm32-unknown-unknown
+python3 scripts/package.py              # modules, manifests, SHA256SUMS in dist/
+```
+
+Before a pull request:
+
+```sh
+cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-rustup target add wasm32-unknown-unknown             # once, for the next line
+python3 scripts/catalog.py --write && python3 scripts/test_catalog.py
 python3 scripts/smoke.py --binary /path/to/ferrixd   # all plugins in a real server
 ```
 
-## FlauschCode-Plugins für ferrixd (WASM, ABI 4)
+Each plugin is a crate in `crates/`. `crates/common` holds what they share on top
+of the SDK: settings, texts in two languages and delayed answers. Names, grants
+and manifests come from `catalog/*.toml`.
 
-| Datei | Zweck | Rechte | Einstellungen (`[plugins.config."<datei>"]`) |
-|---|---|---|---|
-| `10-antiflood` | blockt Fluten (Rate) und Wiederholungen, warnt einmal, kickt Dauertäter. Opers/Bots ausgenommen | `send_notice`, `kick` | `max_messages`, `window_secs`, `repeat_limit`, `repeat_window_secs`, `strikes_to_kick` (0 = nie kicken), `strike_window_secs` |
-| `20-linkguard` | Links nur mit Konto; erlaubte Domains samt Subdomains | – | `allow_domains`, `channels` (leer = alle) |
-| `30-greeter` | NOTICE beim ersten Betreten (je Konto, sonst je Nick; nur Prüfsummen gespeichert) | `send_notice` | `channels`, `message` (`{nick}`, `{channel}`) |
-| `40-karma` | `nick++`/`nick--` (nur für Anwesende, kein Eigenlob, Cooldown), `!karma [nick\|top]` | `send_message` | `cooldown_secs` |
-| `50-seen` | `!seen nick` — nur Zeit, Art, Kanal; +s/+p und `hide_channels` werden verschwiegen | `send_message` | `hide_channels` |
-| `60-chanbot` | Bot (`[plugins.bots."60-chanbot"]`) hält die Standardkanäle offen (leere Kanäle räumt ferrixd sonst ab) und kommt zurück, wenn er fehlt; `+o` für Konten aus `op_accounts`; `+I`-Masken nach jedem Neustart; **Schutz:** Topic, `+o` und Kanalmodi nur für `trusted_accounts`/Opers/Bots (damit auch kein `RENAME`), leere Kanäle legt der Bot an statt des ersten Nutzers | `bot`, `mode` | `nick`, `channels`, `op_accounts`, `invex` (`"#ops ~a:konto maske; #x maske"`), `check_secs`, `protect` (leer = `channels`), `trusted_accounts` |
+## Versions and releases
 
-`karma` und `seen` antworten im nächsten Timer-Takt (`[plugins] tick_secs = 1`):
-ferrixd führt Plugin-Aktionen vor der Zustellung der auslösenden Nachricht
-aus, eine sofortige Antwort stünde sonst über der Frage.
+All plugins have one version, which counts for the repository: they are built,
+tested and released together. A release can therefore contain plugins that did
+not change; the [changelog](CHANGELOG.md) says which did.
 
-### Bauen und ausrollen
-
-```bash
-./build.sh                 # Tests + Release-Build im rust:1.95-Container → ../plugins/*.wasm + Manifest (SHA-256 gepinnt)
-docker restart ferrixd     # Plugins laden nur beim Start (vorher: ferrixd ctl clients)
-docker exec ferrixd ferrixd ctl plugins    # Aufrufe, Blocks, Abstürze (traps) je Plugin
-```
-
-Rechte entziehen ohne Neustart: Zeile in `[plugins.grants]` löschen + REHASH,
-oder `ferrixd ctl plugin revoke <plugin> <recht>`.
-Plugin abschalten: `.wasm` + `.plugin.toml` aus `/opt/ferrixd/plugins` nehmen, Neustart.
-
-Zustand (KV, Base64 je Zeile): `/var/lib/ferrixd/plugin-state/<plugin>.kv`
-im Volume — nur bei gestopptem ferrixd bearbeiten (Plugins halten ihn auch im Speicher).
-
-`crates/sdk`: gemeinsame Hüllen (fester `alloc`-Puffer — der Host gibt nie frei —,
-Host-Aufrufe, Platzhalter für native Tests, verzögerte Antworten).
+To release, set the version in `Cargo.toml` and in the catalog entries, run
+`cargo check` and `scripts/catalog.py --write`, date the section in the
+changelog, and publish a GitHub Release with the tag `vX.Y.Z` on `main`. The
+[workflow](.github/workflows/release.yml) builds and attests the files and
+attaches them.

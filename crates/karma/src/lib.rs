@@ -1,23 +1,52 @@
-//! **40-karma** — `nick++` / `nick--` und `!karma`.
+//! **40-karma**: `nick++`, `nick--` and `!karma`.
 //!
-//!   • `Ada++` / `Ada--` (auch `Ada: ++`-frei, nur direkt angehängt) zählt,
-//!     wenn Ada gerade im Kanal ist — so bleibt `c++` unbehelligt.
-//!   • `!karma` (eigenes), `!karma Ada`, `!karma top` (die besten 5).
+//!   • `Ada++` and `Ada--` count if Ada is in the channel, so `c++` does not.
+//!   • `!karma` (one's own), `!karma Ada`, `!karma top` (the best five).
 //!
-//! Gezählt wird je Konto, ohne Konto je Nick. Selbstlob zählt nicht, und
-//! dieselbe Person kann dieselbe Person nur alle `cooldown_secs` bewerten.
-//! Höchstens 3 Bewertungen pro Nachricht, höchstens 200 Einträge (danach
-//! fällt der unauffälligste heraus).
+//! Points belong to the account, or to the nick of people without one.
+//! Nobody can praise themselves, and rate the same person only every
+//! `cooldown_secs`. At most 3 votes per message and [`MAX_ENTRIES`] entries;
+//! then the one closest to zero makes room.
 //!
-//! Rechte: `send_message`.
+//! More settings: `language`, `text_*`. Grants: `send_message`. Needs
+//! `[plugins] tick_secs = 1` to answer.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use ferrix_sdk as fx;
+use ferrixd_plugin as fx;
+use plugin_common::{Text, account_of, answer, config_num, fold, is_nick, send_answers};
 
-fx::export_alloc!();
-fx::export_deferred_timer!();
+const NOBODY: Text = Text {
+    key: "nobody",
+    en: "Nobody has karma yet.",
+    de: "Noch hat niemand Karma.",
+};
+const TOP: Text = Text {
+    key: "top",
+    en: "Most karma: {list}",
+    de: "Karma-Bestenliste: {list}",
+};
+const SCORE: Text = Text {
+    key: "score",
+    en: "{nick} has {score} karma.",
+    de: "{nick} hat {score} Karma.",
+};
+const NONE: Text = Text {
+    key: "none",
+    en: "{nick} has no karma yet.",
+    de: "{nick} hat noch kein Karma.",
+};
+const NEW_SCORE: Text = Text {
+    key: "new_score",
+    en: "{nick} now has {score} karma.",
+    de: "{nick} hat jetzt {score} Karma.",
+};
+const SELF: Text = Text {
+    key: "self",
+    en: "{nick}: You cannot praise yourself.",
+    de: "{nick}: Eigenlob zählt nicht.",
+};
 
 const MAX_ENTRIES: usize = 200;
 const INDEX: &str = "idx";
@@ -26,7 +55,7 @@ thread_local! {
     static LAST_VOTE: RefCell<HashMap<(String, String), i64>> = RefCell::new(HashMap::new());
 }
 
-/// Ein `nick++`/`nick--` aus der Nachricht.
+/// One `nick++` or `nick--` in a message.
 #[derive(Debug, PartialEq, Eq)]
 struct Vote {
     nick: String,
@@ -39,56 +68,57 @@ fn parse_votes(text: &str) -> Vec<Vote> {
             let token = token.trim_end_matches([',', '.', '!', '?', ';', ':', ')']);
             let (nick, delta) = if let Some(n) = token.strip_suffix("++") {
                 (n, 1)
-            } else if let Some(n) = token.strip_suffix("--") {
-                (n, -1)
             } else {
-                return None;
+                (token.strip_suffix("--")?, -1)
             };
             let nick = nick.trim_start_matches('@');
-            fx::is_nick(nick).then(|| Vote { nick: nick.to_owned(), delta })
+            is_nick(nick).then(|| Vote {
+                nick: nick.to_owned(),
+                delta,
+            })
         })
         .take(3)
         .collect()
 }
 
-/// Gespeicherte Form: `"<punkte>|<anzeigename>"`.
+/// Stored as `"<points>|<name to show>"`.
 fn read(key: &str) -> Option<(i64, String)> {
-    let raw = fx::kv_get(&format!("k:{key}"))?;
+    let raw = fx::kv_get_string(&format!("k:{key}"))?;
     let (score, name) = raw.split_once('|')?;
     Some((score.parse().ok()?, name.to_owned()))
 }
 
 fn index() -> Vec<String> {
-    fx::kv_get(INDEX)
-        .map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect())
-        .unwrap_or_default()
+    let list = fx::kv_get_string(INDEX).unwrap_or_default();
+    let keys = list.split(',').filter(|s| !s.is_empty());
+    keys.map(str::to_owned).collect()
 }
 
 fn write(key: &str, score: i64, name: &str) {
     let mut idx = index();
     if !idx.iter().any(|k| k == key) {
         if idx.len() >= MAX_ENTRIES {
-            // Den mit dem kleinsten Betrag verdrängen.
+            // The one closest to zero makes room.
             if let Some((pos, _)) = idx
                 .iter()
                 .enumerate()
                 .min_by_key(|(_, k)| read(k).map_or(0, |(s, _)| s.abs()))
             {
                 let old = idx.remove(pos);
-                fx::kv_set(&format!("k:{old}"), "");
+                fx::kv_delete(&format!("k:{old}"));
             }
         }
         idx.push(key.to_owned());
-        fx::kv_set(INDEX, &idx.join(","));
+        fx::kv_set(INDEX, idx.join(","));
     }
-    fx::kv_set(&format!("k:{key}"), &format!("{score}|{name}"));
+    fx::kv_set(&format!("k:{key}"), format!("{score}|{name}"));
 }
 
-/// Schlüssel und Anzeigename für einen Nick: angemeldet → Konto.
+/// Key and name of a nick: its account if it is logged in.
 fn identity(nick: &str) -> (String, String) {
-    match fx::user_info(nick).as_ref().and_then(fx::account_of) {
-        Some(account) => (format!("a.{}", fx::fold(&account)), account),
-        None => (format!("n.{}", fx::fold(nick)), nick.to_owned()),
+    match fx::user_info(nick).as_ref().and_then(account_of) {
+        Some(account) => (format!("a.{}", fold(&account)), account),
+        None => (format!("n.{}", fold(nick)), nick.to_owned()),
     }
 }
 
@@ -96,89 +126,91 @@ fn top() -> String {
     let mut rows: Vec<(i64, String)> = index().iter().filter_map(|k| read(k)).collect();
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     if rows.is_empty() {
-        return "Noch hat niemand Karma.".to_owned();
+        return NOBODY.get();
     }
-    let list: Vec<String> = rows.iter().take(5).map(|(s, n)| format!("{n} ({s:+})")).collect();
-    format!("Karma-Bestenliste: {}", list.join(", "))
+    let list: Vec<String> = rows
+        .iter()
+        .take(5)
+        .map(|(s, n)| format!("{n} ({s:+})"))
+        .collect();
+    TOP.fill(&[("list", &list.join(", "))])
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_message_v2(ptr: i32, len: i32) -> i32 {
-    let Some(event) = fx::payload(ptr, len) else { return 0 };
-    let source = fx::field(&event, "source");
-    let channel = fx::field(&event, "target");
-    let text = fx::field(&event, "text").trim();
-    if source.is_empty() || !channel.starts_with('#') {
-        return 0;
+/// The answer to `!karma <argument>`, if it is one.
+fn asked(source: &str, argument: &str) -> Option<String> {
+    if argument.eq_ignore_ascii_case("top") {
+        return Some(top());
     }
+    let who = if argument.is_empty() {
+        source
+    } else {
+        argument
+    };
+    if !is_nick(who) {
+        return None;
+    }
+    let (key, name) = identity(who);
+    Some(match read(&key) {
+        Some((score, name)) => SCORE.fill(&[("nick", &name), ("score", &format!("{score:+}"))]),
+        None => NONE.fill(&[("nick", &name)]),
+    })
+}
 
+/// Whether `giver` may rate `key` again.
+fn may_vote(giver: &str, key: &str) -> bool {
+    let cooldown = config_num("cooldown_secs", 60).max(0) * 1000;
+    let now = fx::now_ms();
+    LAST_VOTE.with_borrow_mut(|last| {
+        last.retain(|_, t| now - *t < cooldown);
+        let pair = (giver.to_owned(), key.to_owned());
+        last.insert(pair, now).is_none_or(|before| {
+            last.insert((giver.to_owned(), key.to_owned()), before);
+            false
+        })
+    })
+}
+
+fx::hook!(ferrix_on_message_v2, |ev| {
+    let (source, channel) = (ev.str("source"), ev.str("target"));
+    let text = ev.str("text").trim();
+    if source.is_empty() || !channel.starts_with('#') {
+        return;
+    }
     if let Some(rest) = text.strip_prefix("!karma") {
-        if !(rest.is_empty() || rest.starts_with(' ')) {
-            return 0;
+        if (rest.is_empty() || rest.starts_with(' '))
+            && let Some(reply) = asked(source, rest.trim())
+        {
+            answer(channel, &reply);
         }
-        let arg = rest.trim();
-        let reply = if arg.eq_ignore_ascii_case("top") {
-            top()
-        } else {
-            let who = if arg.is_empty() { source } else { arg };
-            if !fx::is_nick(who) {
-                return 0;
-            }
-            let (key, name) = identity(who);
-            match read(&key) {
-                Some((score, stored)) => format!("{stored} hat {score:+} Karma."),
-                None => format!("{name} hat noch kein Karma."),
-            }
-        };
-        fx::defer_message(channel, &reply);
-        return 0;
+        return;
     }
 
     let votes = parse_votes(text);
     if votes.is_empty() {
-        return 0;
+        return;
     }
-    let members: Vec<String> = fx::channel_members(channel)
-        .unwrap_or_default()
-        .iter()
-        .map(|m| fx::fold(m.trim_start_matches(['@', '+', '%', '&', '~'])))
-        .collect();
+    let members = fx::channel_members(channel).unwrap_or_default();
+    let present = |nick: &str| members.iter().any(|m| fold(m) == fold(nick));
     let (giver, _) = identity(source);
-    let cooldown = fx::config_num("cooldown_secs", 60).max(0) * 1000;
-    let now = fx::now_ms();
     let mut replies = Vec::new();
-
-    for vote in votes {
-        if !members.contains(&fx::fold(&vote.nick)) {
-            continue; // kein Mensch im Kanal → vermutlich `c++` o.ä.
-        }
+    // Nobody of that name here: probably `c++` or the like.
+    for vote in votes.iter().filter(|v| present(&v.nick)) {
         let (key, name) = identity(&vote.nick);
         if key == giver {
-            replies.push(format!("{source}: Eigenlob zählt nicht."));
-            continue;
-        }
-        let pair = (giver.clone(), key.clone());
-        let fresh = LAST_VOTE.with_borrow_mut(|last| {
-            last.retain(|_, t| now - *t < cooldown);
-            if last.contains_key(&pair) {
-                false
-            } else {
-                last.insert(pair, now);
-                true
-            }
-        });
-        if !fresh {
-            continue; // stilles Ignorieren statt Kanal-Lärm
-        }
-        let score = read(&key).map_or(0, |(s, _)| s) + vote.delta;
-        write(&key, score, &name);
-        replies.push(format!("{name} hat jetzt {score:+} Karma."));
+            replies.push(SELF.fill(&[("nick", source)]));
+        } else if may_vote(&giver, &key) {
+            let score = read(&key).map_or(0, |(s, _)| s) + vote.delta;
+            write(&key, score, &name);
+            let score = format!("{score:+}");
+            replies.push(NEW_SCORE.fill(&[("nick", &name), ("score", &score)]));
+        } // else: too early. Saying so would only add noise.
     }
     if !replies.is_empty() {
-        fx::defer_message(channel, &replies.join(" "));
+        answer(channel, &replies.join(" "));
     }
-    0
-}
+});
+
+fx::hook!(ferrix_on_timer, |_ev| send_answers());
 
 #[cfg(test)]
 mod tests {
@@ -187,14 +219,31 @@ mod tests {
     #[test]
     fn votes() {
         assert_eq!(
-            parse_votes("danke Ada++ und Bob--, aber c++ nicht"),
+            parse_votes("thanks Ada++ and Bob--, but not c++"),
             vec![
-                Vote { nick: "Ada".into(), delta: 1 },
-                Vote { nick: "Bob".into(), delta: -1 },
-                Vote { nick: "c".into(), delta: 1 },
+                Vote {
+                    nick: "Ada".into(),
+                    delta: 1
+                },
+                Vote {
+                    nick: "Bob".into(),
+                    delta: -1
+                },
+                Vote {
+                    nick: "c".into(),
+                    delta: 1
+                },
             ]
         );
         assert!(parse_votes("i++ 1++ ++").iter().all(|v| v.nick == "i"));
         assert_eq!(parse_votes("a++ b++ c++ d++").len(), 3);
+    }
+
+    #[test]
+    fn a_second_vote_has_to_wait() {
+        assert!(may_vote("a.ada", "a.bob"));
+        assert!(!may_vote("a.ada", "a.bob"));
+        assert!(may_vote("a.ada", "a.cy"));
+        assert!(may_vote("a.bob", "a.ada"));
     }
 }

@@ -1,12 +1,12 @@
 name = "seen"
 summary = "Answers !seen with when and where somebody was last active"
 kind = "official"
-version = "1.0.0"
+version = "2.0.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/seen"
 module = "50-seen"
-language = "German"
+language = "English, German"
 abi = 3
 ferrixd = "1.4.0"
 capabilities = ["send_message"]
@@ -23,4 +23,6 @@ tick_secs = 1
 hide_channels = "#ops, #staff"'''
 
 [settings]
-hide_channels = "channels it says nothing about (#ops)"
+hide_channels = "channels it says nothing about, besides secret and private ones (none)"
+language = "`en` or `de` (en)"
+"text_*" = "own words for one text: `self`, `online`, `away`, `never`, `last`, `wrote`, `wrote_private`, `joined`, `joined_private`, `left`, `left_private`, `quit`, `renamed`, `came_as`, `there`, `ago_now`, `ago_minutes`, `ago_hours`, `ago_day`, `ago_days`"
