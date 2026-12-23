@@ -106,13 +106,13 @@ pub fn account_of(info: &Json) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Whether a channel is secret or private (`+s`, `+p`).
+/// Whether a channel is neither secret nor private (`+s`, `+p`). `None` if it
+/// does not exist: nobody knows then what it was.
 #[must_use]
-pub fn channel_is_secret(channel: &str) -> bool {
-    fx::channel_info(channel).is_some_and(|info| {
-        let flags = info.str("modes").split(' ').next().unwrap_or("");
-        flags.contains(['s', 'p'])
-    })
+pub fn channel_is_public(channel: &str) -> Option<bool> {
+    let info = fx::channel_info(channel)?;
+    let flags = info.str("modes").split(' ').next().unwrap_or("");
+    Some(!flags.contains(['s', 'p']))
 }
 
 /// Make nicks, accounts and channel names comparable.

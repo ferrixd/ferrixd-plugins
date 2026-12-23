@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import os
 import tempfile
 import tomllib
 import unittest
@@ -62,7 +63,10 @@ class Entries(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             out, modules = Path(tmp) / "out", Path(tmp)
             (modules / "seen.wasm").write_bytes(b"module")
+            umask = os.umask(0o077)
+            self.addCleanup(os.umask, umask)
             files = [path.name for path in package.package([entry("seen"), entry("word-filter")], out, modules)]
+            self.assertEqual({(out / name).stat().st_mode & 0o777 for name in files[:2]}, {0o644})
             self.assertEqual(files, ["50-seen.wasm", "50-seen.plugin.toml", "SHA256SUMS"])
             digest = hashlib.sha256(b"module").hexdigest()
             manifest = tomllib.loads((out / "50-seen.plugin.toml").read_text())

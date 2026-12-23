@@ -18,7 +18,7 @@ and the plugins the project maintains.
 | [`30-greeter`](CATALOG.md#greeter) | A notice at the first visit, once per account or nick. Only checksums are stored | `send_notice` |
 | [`40-karma`](CATALOG.md#karma) | `nick++` and `nick--` for people who are there, not for oneself, with a waiting time. `!karma [nick\|top]` | `send_message` |
 | [`50-seen`](CATALOG.md#seen) | `!seen <nick>` tells when, how and where, never what was said. Quiet about `+s` and `+p` channels and those in `hide_channels` | `send_message` |
-| [`60-chanbot`](CATALOG.md#chanbot) | A bot keeps channels open that ferrixd would remove when empty, and comes back when it is missing. Gives `+o` to accounts and restores `+I` masks after a restart. Only trusted accounts, operators and bots change topic, modes and `+o` or rename a channel, and nobody but the bot creates one | `bot`, `mode` |
+| [`60-chanbot`](CATALOG.md#chanbot) | A bot keeps channels open that ferrixd would remove when empty, and comes back when it is missing. Gives `+o` to accounts and restores `+I` masks after a restart. Only trusted accounts, operators and bots change topic, modes and `+o` or rename a channel, and only they and the bot create one | `bot`, `mode` |
 
 They speak English; `language = "de"` makes them speak German, and
 `text_<key>` replaces a single text. The catalog lists the keys of each plugin.

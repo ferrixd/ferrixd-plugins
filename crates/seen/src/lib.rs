@@ -1,8 +1,9 @@
 //! **50-seen**: `!seen <nick>` says when somebody was last there.
 //!
 //! For each nick only **time, kind and channel** are stored, never what was
-//! said. Channels with `+s` or `+p` and those in `hide_channels` are not named
-//! in answers. At most [`MAX_ENTRIES`] nicks are kept; those that were silent
+//! said. Channels with `+s` or `+p` are neither stored nor named in answers.
+//! Those in `hide_channels` and those that no longer exist are not named
+//! either. At most [`MAX_ENTRIES`] nicks are kept; those that were silent
 //! the longest make room. Messages alone are written once per minute and nick
 //! at most.
 //!
@@ -13,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use ferrixd_plugin as fx;
-use plugin_common::{Text, answer, channel_is_secret, config_list, fold, is_nick, send_answers};
+use plugin_common::{Text, answer, channel_is_public, config_list, fold, is_nick, send_answers};
 
 const MAX_ENTRIES: usize = 200;
 const INDEX: &str = "idx";
@@ -54,7 +55,8 @@ struct Sighting {
     at: i64,
     /// `msg`, `join`, `part`, `quit`, `nick` or `renamed`
     kind: String,
-    /// The channel, or the other nick for `nick` and `renamed`.
+    /// The channel (empty if it was not public), or the other nick for `nick`
+    /// and `renamed`.
     detail: String,
 }
 
@@ -126,6 +128,20 @@ fn record(nick: &str, kind: &str, detail: &str) {
     fx::kv_set(&format!("s:{key}"), sighting.encode());
 }
 
+/// Record something in a channel, without its name if that is not public.
+fn record_in(nick: &str, kind: &str, channel: &str) {
+    // One that does not exist yet is about to be created by a join.
+    let public = channel_is_public(channel) != Some(false);
+    record(nick, kind, if public { channel } else { "" });
+}
+
+/// Whether answers may name the channel. One that is gone may have been
+/// secret at the end.
+fn may_name(channel: &str) -> bool {
+    !config_list("hide_channels").contains(&fold(channel))
+        && channel_is_public(channel) == Some(true)
+}
+
 fn ago(ms: i64) -> String {
     let mins = (ms / 60_000).max(0);
     let (hours, days) = (mins / 60, mins / 1440);
@@ -138,13 +154,12 @@ fn ago(ms: i64) -> String {
     }
 }
 
-fn describe(s: &Sighting, now: i64) -> String {
+fn describe(s: &Sighting, now: i64, may_name: impl Fn(&str) -> bool) -> String {
     let at_channel = |open: Text, private: Text| {
-        let hidden = config_list("hide_channels").contains(&fold(&s.detail));
-        if hidden || channel_is_secret(&s.detail) {
-            private.get()
-        } else {
+        if !s.detail.is_empty() && may_name(&s.detail) {
             open.fill(&[("channel", &s.detail)])
+        } else {
+            private.get()
         }
     };
     let names = [("nick", s.nick.as_str()), ("other", s.detail.as_str())];
@@ -176,7 +191,7 @@ fn reply(source: &str, query: &str) -> String {
     }
     let stored = fx::kv_get_string(&format!("s:{}", fold(query)));
     match stored.as_deref().and_then(Sighting::decode) {
-        Some(sighting) => describe(&sighting, fx::now_ms()),
+        Some(sighting) => describe(&sighting, fx::now_ms(), may_name),
         None => NEVER.fill(&[("nick", query)]),
     }
 }
@@ -192,18 +207,18 @@ fx::hook!(ferrix_on_message_v2, |ev| {
             answer(channel, &reply(source, query));
         }
     }
-    record(source, "msg", channel);
+    record_in(source, "msg", channel);
 });
 
 fx::hook!(ferrix_on_timer, |_ev| send_answers());
 
-fx::hook!(ferrix_on_join, |ev| record(
+fx::hook!(ferrix_on_join, |ev| record_in(
     ev.str("nick"),
     "join",
     ev.str("channel")
 ));
 
-fx::hook!(ferrix_on_part, |ev| record(
+fx::hook!(ferrix_on_part, |ev| record_in(
     ev.str("nick"),
     "part",
     ev.str("channel")
@@ -252,8 +267,19 @@ mod tests {
                 "A|b was last seen 2 h 0 min ago: changed the nick to Cy.",
             ),
         ] {
-            assert_eq!(describe(&sighting(kind, detail), 2 * HOUR), expected);
+            let s = sighting(kind, detail);
+            assert_eq!(describe(&s, 2 * HOUR, |_| true), expected);
         }
+    }
+
+    #[test]
+    fn only_public_channels_are_named() {
+        let private = "A|b was last seen just now: wrote in a private channel.";
+        assert_eq!(describe(&sighting("msg", "#x"), 0, |_| false), private);
+        // Not public when it was stored, whatever it is now.
+        assert_eq!(describe(&sighting("msg", ""), 0, |_| true), private);
+        // Without a server there are no channels: `#x` is one that is gone.
+        assert_eq!(describe(&sighting("msg", "#x"), 0, may_name), private);
     }
 
     #[test]

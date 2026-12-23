@@ -39,6 +39,8 @@ where it did before. It needs Python 3.11. Stored data stays valid.
 
 - linkguard missed links behind other characters or in formatted text, and read
   the host differently from browsers when there was a backslash (#2).
+- seen named a secret channel once it was empty and gone. It no longer stores
+  the names of secret and private channels, and names only those that exist.
 
 ### Security
 

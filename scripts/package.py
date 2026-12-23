@@ -39,6 +39,7 @@ def package(entries: list[dict], out: Path, built: Path = BUILT) -> list[Path]:
             (f"{entry['module']}.plugin.toml", manifest(entry, hashlib.sha256(module).hexdigest()).encode()),
         ):
             (out / name).write_bytes(content)
+            (out / name).chmod(0o644)  # whatever the umask: the server is another user
             written.append(out / name)
     sums = "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in written)
     (out / "SHA256SUMS").write_text(sums)

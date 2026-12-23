@@ -233,14 +233,15 @@ fn give_ops(budget: &mut usize) {
 }
 
 /// Set the `+I` masks of channels that exist, once since the server started.
-fn set_exceptions(budget: &mut usize) {
+/// `false` if some are left for the next tick.
+fn set_exceptions(budget: &mut usize) -> bool {
     for (channel, masks) in parse_invex(&fx::config_or("invex", "")) {
-        if *budget == 0 {
-            break;
-        }
         let done = STATE.with_borrow(|state| state.invex_done.contains(&channel));
         if done || fx::channel_info(&channel).is_none() {
             continue;
+        }
+        if *budget == 0 {
+            return false;
         }
         let flags = format!("+{}", "I".repeat(masks.len()));
         if fx::set_mode(&channel, &format!("{flags} {}", masks.join(" "))) {
@@ -249,6 +250,7 @@ fn set_exceptions(budget: &mut usize) {
             STATE.with_borrow_mut(|state| state.invex_done.insert(channel));
         }
     }
+    true
 }
 
 /// Bring the bot back to every channel it is missing in. `false` if some are
@@ -285,8 +287,9 @@ fx::hook!(ferrix_on_timer, |_ev| {
         ticks >= every
     });
     if due {
-        set_exceptions(&mut budget);
-        if !bring_bot(&mut budget) {
+        let masks_set = set_exceptions(&mut budget);
+        let bot_there = bring_bot(&mut budget);
+        if !(masks_set && bot_there) {
             STATE.with_borrow_mut(|state| state.since_check = Some(every));
         }
     }

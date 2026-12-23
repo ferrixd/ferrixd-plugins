@@ -100,8 +100,9 @@ fn host_of(rest: &str) -> String {
         .to_owned()
 }
 
-/// The hosts of everything with a scheme, wherever it stands in a word.
-fn scheme_hosts(text: &str) -> Vec<String> {
+/// Everything with a scheme, wherever it stands in a word: where the `:` is,
+/// and the host.
+fn scheme_hosts(text: &str) -> Vec<(usize, String)> {
     let slash = |c: char| c == '/' || c == '\\';
     text.match_indices(':')
         .filter_map(|(at, _)| {
@@ -113,20 +114,20 @@ fn scheme_hosts(text: &str) -> Vec<String> {
                 .count();
             let rest = &text[at + 1..];
             let slashes = rest.chars().take_while(|c| slash(*c)).count();
-            (letters >= 2 && slashes >= 2).then(|| host_of(&rest[slashes..]))
+            (letters >= 2 && slashes >= 2).then(|| (at, host_of(&rest[slashes..])))
         })
-        .filter(|host| !host.is_empty())
+        .filter(|(_, host)| !host.is_empty())
         .collect()
 }
 
-/// Whether `host` can be a domain, by its ending.
-fn is_domain(host: &str, bare: Bare) -> bool {
+/// Whether `host` can be a domain, by its ending. With a path, `x.rs` is one.
+fn is_domain(host: &str, path: bool) -> bool {
     let label = |l: &str| !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-');
     let Some((name, ending)) = host.rsplit_once('.') else {
         return false;
     };
     let domain = ending.starts_with("xn--") || ending.chars().all(char::is_alphabetic);
-    let file = FILES.contains(&ending) || (bare == Bare::All && FILES_OR_DOMAINS.contains(&ending));
+    let file = FILES.contains(&ending) || (!path && FILES_OR_DOMAINS.contains(&ending));
     name.split('.').all(label) && ending.chars().count() >= 2 && domain && !file
 }
 
@@ -139,9 +140,12 @@ fn bare_host(text: &str, bare: Bare) -> Option<String> {
         after = port.trim_start_matches(|c: char| c.is_ascii_digit());
     }
     let path = after.starts_with(['/', '\\', '?']);
-    let link = host.strip_prefix("www.").is_some_and(|h| h.contains('.'))
-        || SHORT.iter().any(|s| text.starts_with(s))
-        || (bare != Bare::No && (path || bare == Bare::All) && is_domain(host, bare));
+    if host.strip_prefix("www.").is_some_and(|h| h.contains('.')) {
+        // Clients put `http://` in front, and `www.a.b:x@host` leads to `host`.
+        return Some(host_of(text));
+    }
+    let link = SHORT.iter().any(|s| text.starts_with(s))
+        || (bare != Bare::No && (path || bare == Bare::All) && is_domain(host, path));
     link.then(|| host.to_owned())
 }
 
@@ -150,8 +154,11 @@ fn bare_hosts(text: &str, bare: Bare) -> Vec<String> {
     let between = |c: char| c.is_whitespace() || c.is_control() || "()<>[]{}\"'`,;|*".contains(c);
     text.split(between)
         .flat_map(|word| {
-            // `see:evil.example/x` and `url=evil.example/x`, too.
+            // `see:evil.example/x` and `url=evil.example/x`, too, but not what
+            // is part of an address with a scheme.
+            let url = scheme_hosts(word).first().map_or(word.len(), |(at, _)| *at);
             let starts = word.match_indices([':', '=']).map(|(at, _)| at + 1);
+            let starts = starts.take_while(move |at| *at <= url);
             std::iter::once(0).chain(starts).map(move |at| &word[at..])
         })
         .filter_map(|word| bare_host(word, bare))
@@ -161,9 +168,8 @@ fn bare_hosts(text: &str, bare: Bare) -> Vec<String> {
 /// Every host that the message links to.
 fn link_hosts(text: &str, bare: Bare) -> Vec<String> {
     let text = visible(text);
-    let mut hosts = scheme_hosts(&text);
-    hosts.extend(bare_hosts(&text, bare));
-    hosts
+    let with_scheme = scheme_hosts(&text).into_iter().map(|(_, host)| host);
+    with_scheme.chain(bare_hosts(&text, bare)).collect()
 }
 
 fn allowed(host: &str, allow: &[String]) -> bool {
@@ -233,6 +239,10 @@ mod tests {
             "evil.example:8080/x",
             "evil.example\\x",
             "evil.xn--p1ai/x",
+            "url=evil.example/x",
+            "url=evil.example/x?u=https://ok.example/",
+            "https://ok.example/,evil.example/x",
+            "www.ok.example:x@evil.example/",
         ] {
             assert!(blocked(text, Bare::Path), "{text:?}");
         }
@@ -248,6 +258,8 @@ mod tests {
             "e.g./i.e. a...b/c",
             "write to somebody@evil.example/x",
             "https://ok.example/evil.example/x",
+            "https://ok.example/search?q=evil.example/x&r=a:evil.example/y",
+            "www.ok.example/x www.ok.example:8080",
             "https://irc.ok.example:8443/x (ok.example/y)",
             "<https://ok.example>, https://ok.example.",
             "www. is not an address",
@@ -262,7 +274,10 @@ mod tests {
         assert!(!blocked("evil.example/x", Bare::No));
         assert!(!blocked("evil.example", Bare::Path));
         assert!(blocked("look at evil.example!", Bare::All));
-        assert!(blocked("evil.rs/x", Bare::Path));
+        for text in ["evil.rs/x", "evil.zip/x", "evil.example/x"] {
+            assert!(blocked(text, Bare::Path), "{text:?}");
+            assert!(blocked(text, Bare::All), "{text:?}");
+        }
         for text in ["file.txt", "main.rs", "README.md", "1.2.3", "3.5 e.g. x"] {
             assert!(!blocked(text, Bare::All), "{text:?}");
         }
