@@ -36,6 +36,14 @@ class Entries(unittest.TestCase):
         self.assertIn("`config` grants", self.problems("seen", capabilities=["send_message", "kline"]))
         self.assertIn("unknown capability", self.problems("seen", capabilities=["root"]))
 
+        both = '[plugins.grants]\nseen = ["send_message"]\nother = ["kline"]\n'
+        self.assertIn("more than one plugin", self.problems("seen", config=both))
+
+    def test_a_broken_configuration_is_reported(self):
+        self.assertIn("not valid TOML", self.problems("seen", config="[plugins"))
+        self.assertIn("tables only", self.problems("seen", config="[server]"))
+        self.assertIn("tables only", self.problems("seen", config="plugins = 1"))
+
     def test_official_entries_match_the_repository(self):
         self.assertIn("the repository says", self.problems("greeter", version="9.9.9"))
         self.assertIn("the repository says", self.problems("greeter", module="31-greeter"))
@@ -49,7 +57,19 @@ class Entries(unittest.TestCase):
     def test_nothing_can_be_smuggled_into_the_page(self):
         self.assertIn("https://", self.problems("seen", source="javascript:alert(1)"))
         self.assertIn("`summary` may not", self.problems("seen", summary="<b>x</b>"))
+        for text in ("a | b", "a\nb", 5):
+            self.assertIn("setting `x`", self.problems("seen", settings={"x": text}))
         self.assertIn("no HTML", self.problems("seen", description="<script>"))
+
+    def test_the_page_says_what_was_tested(self):
+        page = {name: "\n".join(catalog.render_entry(entry(name))) for name in ("seen", "word-filter")}
+        self.assertIn("the latest ferrixd release", page["seen"])
+        self.assertIn("each change to ferrixd", page["word-filter"])
+        community = {"kind": "community", "tested": "1.14.0"}
+        for revision, shown in (("v1.10.0-beta.2+build", "v1.10.0-beta.2+build"), ("ab" * 20, "ab" * 6)):
+            text = "\n".join(catalog.render_entry(entry("seen", **community, revision=revision)))
+            self.assertIn(f"(`{shown}`)", text)
+            self.assertIn("ferrixd 1.14.0", text)
 
 
 if __name__ == "__main__":

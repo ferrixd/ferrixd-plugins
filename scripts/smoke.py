@@ -165,6 +165,8 @@ def main() -> None:
                     break
                 except OSError:
                     time.sleep(0.1)
+            else:
+                raise SystemExit("ferrixd did not accept connections")
             time.sleep(2)  # the bot joins at its first timer tick
             use(port)
             ctl = [binary, "ctl", "--socket", str(work / "ctl"), "--json", "plugins"]

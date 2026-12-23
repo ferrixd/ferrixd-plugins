@@ -13,6 +13,7 @@ and the plugins the project maintains.
 python3 scripts/catalog.py --write    # check catalog/*.toml, update CATALOG.md
 python3 scripts/test_catalog.py
 cargo test --workspace
+rustup target add wasm32-unknown-unknown             # once, for the next line
 python3 scripts/smoke.py --binary /path/to/ferrixd   # all plugins in a real server
 ```
 

@@ -117,7 +117,7 @@ Welcomes people who join a channel for the first time. Shows how a plugin acts w
 | Version | 1.0.0 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
-| Tested with | the latest ferrixd release, by CI |
+| Tested with | each change to ferrixd, by its CI |
 | Grants | `send_notice` |
 | License | MIT OR Apache-2.0 |
 | Maintainer | ferrixd, [source](https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/greeter) |
@@ -232,7 +232,7 @@ A bot that answers mentions through an OpenAI-compatible chat API. Shows a bot o
 | Version | 0.1.1 |
 | Plugin ABI | 4 |
 | ferrixd | 1.4.0 or later |
-| Tested with | the latest ferrixd release, by CI |
+| Tested with | each change to ferrixd, by its CI |
 | Grants | `bot`, `http` |
 | License | MIT OR Apache-2.0 |
 | Maintainer | ferrixd, [source](https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/llm-assistant) |
@@ -302,7 +302,7 @@ Blocks channel messages that contain listed words. The smallest useful plugin, a
 | Version | 1.0.0 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
-| Tested with | the latest ferrixd release, by CI |
+| Tested with | each change to ferrixd, by its CI |
 | Grants | none |
 | License | MIT OR Apache-2.0 |
 | Maintainer | ferrixd, [source](https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/word-filter) |

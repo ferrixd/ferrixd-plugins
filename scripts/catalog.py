@@ -56,7 +56,14 @@ def check_fields(entry: dict) -> list[str]:
 
 def check_entry(entry: dict, abi: dict) -> list[str]:
     """What is wrong with the values of a complete entry."""
-    return check_values(entry) + check_abi(entry, abi) + check_config(entry) + check_kind(entry)
+    try:
+        tables = tomllib.loads(entry["config"])
+    except tomllib.TOMLDecodeError as exc:
+        return [*check_values(entry), f"`config` is not valid TOML: {exc}"]
+    if set(tables) != {"plugins"} or not isinstance(tables["plugins"], dict):
+        return [*check_values(entry), "`config` has to hold [plugins…] tables only"]
+    config = tables["plugins"]
+    return check_values(entry) + check_abi(entry, abi) + check_config(entry, config) + check_kind(entry, config)
 
 
 def check_values(entry: dict) -> list[str]:
@@ -67,6 +74,9 @@ def check_values(entry: dict) -> list[str]:
     for key in ("name", "summary", "version", "license", "maintainer", "language"):
         if re.search(r"[|<>\n]", entry.get(key, "")):
             problems.append(f"`{key}` may not hold `|`, `<`, `>` or line breaks")
+    for key, value in entry.get("settings", {}).items():
+        if not isinstance(value, str) or re.search(r"[|<>\n]", key + value):
+            problems.append(f"the text of the setting `{key}` may not hold `|`, `<`, `>` or line breaks")
     if not re.fullmatch(r"https://[^\s()<>|]+", entry["source"]):
         problems.append("`source` has to be an https:// address")
     for key in ("ferrixd", "tested"):
@@ -95,25 +105,26 @@ def check_abi(entry: dict, abi: dict) -> list[str]:
     return problems
 
 
-def check_config(entry: dict) -> list[str]:
+def modules(config: dict) -> list[str]:
+    """The plugins that a [plugins] table is about."""
+    return sorted({name for key in ("grants", "config", "bots") for name in config.get(key, {})})
+
+
+def check_config(entry: dict, config: dict) -> list[str]:
     """The example configuration has to grant and set what the entry says."""
     problems = []
-    try:
-        config = tomllib.loads(entry["config"])
-    except tomllib.TOMLDecodeError as exc:
-        return [f"`config` is not valid TOML: {exc}"]
-    if set(config) != {"plugins"}:
-        problems.append("`config` has to hold [plugins…] tables only")
-    granted = {c for caps in config.get("plugins", {}).get("grants", {}).values() for c in caps}
+    if len(modules(config)) > 1:
+        problems.append(f"`config` is for more than one plugin: {modules(config)}")
+    granted = {c for caps in config.get("grants", {}).values() for c in caps}
     if granted != set(entry["capabilities"]):
         problems.append(f"`config` grants {sorted(granted)}, `capabilities` are {sorted(entry['capabilities'])}")
-    used = {key for table in config.get("plugins", {}).get("config", {}).values() for key in table}
+    used = {key for table in config.get("config", {}).values() for key in table}
     if unknown := used - set(entry.get("settings", {})):
         problems.append(f"`config` uses undocumented settings: {sorted(unknown)}")
     return problems
 
 
-def check_kind(entry: dict) -> list[str]:
+def check_kind(entry: dict, config: dict) -> list[str]:
     """What only official or only community plugins need."""
     problems = []
     if entry["kind"] == "community":
@@ -122,7 +133,7 @@ def check_kind(entry: dict) -> list[str]:
         if "tested" not in entry:
             problems.append("a community plugin needs `tested`, the ferrixd version it was tried with")
     elif entry["kind"] == "official":
-        problems += check_official(entry)
+        problems += check_official(entry, config)
     else:
         problems.append("`kind` is official or community")
     return problems
@@ -134,7 +145,7 @@ def built() -> dict[str, tuple[str, list[str]]]:
     return {crate: (module, [c for c in caps.split(",") if c]) for module, crate, caps in lines}
 
 
-def check_official(entry: dict) -> list[str]:
+def check_official(entry: dict, config: dict) -> list[str]:
     """An official plugin is one of this repository or an example of ferrixd."""
     if entry["source"].startswith(EXAMPLES):
         return []
@@ -151,10 +162,8 @@ def check_official(entry: dict) -> list[str]:
     ]
     if sorted(entry["capabilities"]) != sorted(capabilities):
         problems.append(f"`capabilities` are {entry['capabilities']}, build.sh says {capabilities}")
-    tables = tomllib.loads(entry["config"])["plugins"]
-    names = {name for key in ("grants", "config", "bots") for name in tables.get(key, {})}
-    if names != {module}:
-        problems.append(f"`config` is for {sorted(names)}, the module is called {module}")
+    if modules(config) != [module]:
+        problems.append(f"`config` is for {modules(config)}, the module is called {module}")
     return problems
 
 
@@ -181,14 +190,23 @@ def load() -> tuple[list[dict], list[str]]:
     return entries, problems
 
 
+def tested(entry: dict) -> str:
+    if "tested" in entry:
+        return f"ferrixd {entry['tested']}"
+    # The examples are not built here, but by ferrixd (ci/plugins/plugins.py).
+    return "the latest ferrixd release, by CI" if "module" in entry else "each change to ferrixd, by its CI"
+
+
 def render_entry(entry: dict) -> list[str]:
+    # Of a commit ID the beginning is enough; a tag is a name.
+    revision = re.sub(r"^([0-9a-f]{12})[0-9a-f]{28,}$", r"\1", entry.get("revision", ""))
     caps = ", ".join(f"`{c}`" for c in entry["capabilities"]) or "none"
     source = f"[source]({entry['source']})"
     facts = [
-        ("Version", entry["version"] + (f" (`{entry['revision'][:12]}`)" if "revision" in entry else "")),
+        ("Version", entry["version"] + (f" (`{revision}`)" if revision else "")),
         ("Plugin ABI", str(entry["abi"])),
         ("ferrixd", f"{entry['ferrixd']} or later"),
-        ("Tested with", f"ferrixd {entry['tested']}" if "tested" in entry else "the latest ferrixd release, by CI"),
+        ("Tested with", tested(entry)),
         ("Grants", caps),
         ("License", entry["license"]),
         ("Maintainer", f"{entry['maintainer']}, {source}"),

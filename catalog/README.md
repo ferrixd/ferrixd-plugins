@@ -44,7 +44,7 @@ To update an entry, change `version`, `revision` and `tested` together.
 | `maintainer` | required | who answers for it: a person, project or GitHub name |
 | `source` | required | `https://` address of the source |
 | `revision` | community | the commit ID or version tag this entry describes; not a branch |
-| `abi` | required | the plugin ABI it needs: `ferrixd plugin inspect` shows it (*uses*), and it is `abi` in the manifest |
+| `abi` | required | the lowest plugin ABI it works with: `ferrixd plugin inspect` shows it (*uses*). The manifest may name a newer one, as those of `build.sh` do |
 | `ferrixd` | required | the oldest ferrixd version it works with |
 | `tested` | community | the ferrixd version it was tried with |
 | `capabilities` | required | the grants it needs, `[]` for none |
