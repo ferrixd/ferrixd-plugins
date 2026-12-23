@@ -72,10 +72,10 @@ def check_values(entry: dict) -> list[str]:
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", entry["name"]):
         problems.append("`name` may hold a-z, 0-9 and `-`")
     for key in ("name", "summary", "version", "license", "maintainer", "language"):
-        if re.search(r"[|<>\n]", entry.get(key, "")):
+        if re.search(r"[|<>\r\n]", entry.get(key, "")):
             problems.append(f"`{key}` may not hold `|`, `<`, `>` or line breaks")
     for key, value in entry.get("settings", {}).items():
-        if not isinstance(value, str) or re.search(r"[|<>\n]", key + value):
+        if not isinstance(value, str) or re.search(r"[|<>\r\n]", key + value):
             problems.append(f"the text of the setting `{key}` may not hold `|`, `<`, `>` or line breaks")
     if not re.fullmatch(r"https://[^\s()<>|]+", entry["source"]):
         problems.append("`source` has to be an https:// address")

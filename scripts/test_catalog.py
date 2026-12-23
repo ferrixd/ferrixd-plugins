@@ -57,7 +57,7 @@ class Entries(unittest.TestCase):
     def test_nothing_can_be_smuggled_into_the_page(self):
         self.assertIn("https://", self.problems("seen", source="javascript:alert(1)"))
         self.assertIn("`summary` may not", self.problems("seen", summary="<b>x</b>"))
-        for text in ("a | b", "a\nb", 5):
+        for text in ("a | b", "a\nb", "a\rb", 5):
             self.assertIn("setting `x`", self.problems("seen", settings={"x": text}))
         self.assertIn("no HTML", self.problems("seen", description="<script>"))
 
