@@ -1,0 +1,43 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # New releases of ferrixd have to keep the plugins working.
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check the catalog
+        run: |
+          python3 scripts/test_catalog.py
+          python3 scripts/catalog.py
+
+  plugins:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - name: Download the latest ferrixd release
+        run: |
+          file=ferrixd-x86_64-unknown-linux-musl.tar.gz
+          base=https://github.com/ferrixd/ferrixd/releases/latest/download
+          curl -fsSL --retry 3 -O "$base/$file" -O "$base/SHA256SUMS"
+          grep " $file\$" SHA256SUMS | sha256sum -c
+          tar xzf "$file" -C "$RUNNER_TEMP"
+      - name: Use every plugin in a running server
+        run: python3 scripts/smoke.py --binary "$RUNNER_TEMP/ferrixd"

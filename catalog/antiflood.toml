@@ -1,0 +1,28 @@
+name = "antiflood"
+summary = "Slows down floods and repeated messages, kicks repeat offenders"
+kind = "official"
+version = "1.0.0"
+license = "MIT"
+maintainer = "FlauschCode"
+source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/antiflood"
+module = "10-antiflood"
+language = "German"
+abi = 3
+ferrixd = "1.4.0"
+capabilities = ["send_notice", "kick"]
+description = """
+Limits how many messages a person may send, and how often the same one. Operators and bots are exempt."""
+config = '''
+[plugins.grants]
+"10-antiflood" = ["send_notice", "kick"]
+
+[plugins.config."10-antiflood"]
+strikes_to_kick = "0"'''
+
+[settings]
+max_messages = "messages allowed per window (6)"
+window_secs = "length of that window (8)"
+repeat_limit = "how often the same text may be sent (3)"
+repeat_window_secs = "window for repeated texts (60)"
+strikes_to_kick = "blocked messages until a kick; 0 never kicks (3)"
+strike_window_secs = "how long a strike counts (300)"
