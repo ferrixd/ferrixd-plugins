@@ -1,4 +1,23 @@
-# FlauschCode-Plugins für ferrixd (WASM, ABI 4)
+# ferrixd plugins
+
+The official plugin catalog of [ferrixd](https://github.com/ferrixd/ferrixd),
+and the plugins the project maintains.
+
+- **[CATALOG.md](CATALOG.md)**: every listed plugin, official and community,
+  with its grants and an example configuration
+- **[Add your plugin](catalog/README.md)**: one TOML file and a pull request
+- **[Develop a plugin](https://ferrixd.github.io/ferrixd/guide/plugin-development)**:
+  the guide, with a project template and the SDK
+
+```sh
+python3 scripts/catalog.py --write    # check catalog/*.toml, update CATALOG.md
+python3 scripts/test_catalog.py
+cargo test --workspace
+rustup target add wasm32-unknown-unknown             # once, for the next line
+python3 scripts/smoke.py --binary /path/to/ferrixd   # all plugins in a real server
+```
+
+## FlauschCode-Plugins für ferrixd (WASM, ABI 4)
 
 | Datei | Zweck | Rechte | Einstellungen (`[plugins.config."<datei>"]`) |
 |---|---|---|---|
@@ -13,7 +32,7 @@
 ferrixd führt Plugin-Aktionen vor der Zustellung der auslösenden Nachricht
 aus, eine sofortige Antwort stünde sonst über der Frage.
 
-## Bauen und ausrollen
+### Bauen und ausrollen
 
 ```bash
 ./build.sh                 # Tests + Release-Build im rust:1.95-Container → ../plugins/*.wasm + Manifest (SHA-256 gepinnt)

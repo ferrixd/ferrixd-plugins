@@ -1,0 +1,26 @@
+name = "karma"
+summary = "Counts nick++ and nick--, answers !karma"
+kind = "official"
+version = "1.0.0"
+license = "MIT"
+maintainer = "FlauschCode"
+source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/karma"
+module = "40-karma"
+language = "German"
+abi = 3
+ferrixd = "1.4.0"
+capabilities = ["send_message"]
+description = """
+Only for people who are in the channel, and not for oneself. Needs `[plugins] tick_secs = 1` to answer."""
+config = '''
+[plugins]
+tick_secs = 1
+
+[plugins.grants]
+"40-karma" = ["send_message"]
+
+[plugins.config."40-karma"]
+cooldown_secs = "60"'''
+
+[settings]
+cooldown_secs = "seconds between two votes of one person for the same nick (60)"
