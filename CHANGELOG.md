@@ -5,7 +5,10 @@ All plugins of this repository share one version. The format follows
 
 ## [Unreleased]
 
-This will be 2.0.0, the first release with files to download.
+## [2.0.0] — 2026-12-24
+
+The first release with files to download. The plugins need ferrixd 1.4.0 or
+newer.
 
 ### Upgrading from 1.0.0
 
@@ -33,6 +36,8 @@ where it did before. It needs Python 3.11. Stored data stays valid.
 - No default names a real domain or channel (#3).
 - The plugins use the published SDK `ferrixd-plugin` (#5).
 - The manifests name the lowest ABI a plugin works with.
+- The catalog accepts plugins for plugin ABI 5 (ferrixd 1.16.0). The plugins
+  here do not need it.
 - The README is in English (#7).
 
 ### Fixed
@@ -41,8 +46,13 @@ where it did before. It needs Python 3.11. Stored data stays valid.
   the host differently from browsers when there was a backslash (#2).
 - seen named a secret channel once it was empty and gone. It no longer stores
   the names of secret and private channels, and names only those that exist.
+- chanbot set `+I` masks that did not fit into one timer tick only after the
+  next `check_secs`. Now they follow at the next tick.
 
 ### Security
 
 - CI checks formatting and lints, all actions are pinned to commits, and
   Dependabot proposes updates (#6).
+
+[Unreleased]: https://github.com/ferrixd/ferrixd-plugins/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/ferrixd/ferrixd-plugins/releases/tag/v2.0.0
