@@ -2,8 +2,8 @@
 
 Plugins for [ferrixd](https://github.com/ferrixd/ferrixd).
 [Installing a plugin](https://ferrixd.github.io/ferrixd/reference/plugin-catalog#installing-a-plugin)
-explains the steps; the plugins of this repository are built together with
-`OUT=/etc/ferrixd/plugins ./build.sh`, which also writes their manifests.
+explains the steps. The plugins of this repository are ready to download, or
+to [build](README.md#building) yourself.
 
 - **Official** plugins are maintained by the ferrixd project and tested by CI.
 - **Community** plugins are everything else, wherever they are hosted. Their
@@ -38,15 +38,15 @@ Slows down floods and repeated messages, kicks repeat offenders. Limits how many
 
 | | |
 | --- | --- |
-| Version | 1.0.0 |
+| Version | 2.0.0 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
 | Grants | `send_notice`, `kick` |
 | License | MIT |
 | Maintainer | FlauschCode, [source](https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/antiflood) |
-| Module name | `10-antiflood` |
-| Texts in | German |
+| Download | [10-antiflood.wasm](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/10-antiflood.wasm) and [10-antiflood.plugin.toml](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/10-antiflood.plugin.toml) |
+| Texts in | English, German |
 
 ```toml
 [plugins.grants]
@@ -64,6 +64,8 @@ strikes_to_kick = "0"
 | `repeat_window_secs` | window for repeated texts (60) |
 | `strikes_to_kick` | blocked messages until a kick; 0 never kicks (3) |
 | `strike_window_secs` | how long a strike counts (300) |
+| `language` | `en` or `de` (en) |
+| `text_*` | own words for one text: `rate`, `repeat`, `warning`, `kick` |
 
 ### chanbot
 
@@ -71,15 +73,15 @@ Keeps channels open with a bot, gives accounts operator status, protects topic a
 
 | | |
 | --- | --- |
-| Version | 1.0.0 |
+| Version | 2.0.0 |
 | Plugin ABI | 4 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
 | Grants | `bot`, `mode` |
 | License | MIT |
 | Maintainer | FlauschCode, [source](https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/chanbot) |
-| Module name | `60-chanbot` |
-| Texts in | German |
+| Download | [60-chanbot.wasm](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/60-chanbot.wasm) and [60-chanbot.plugin.toml](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/60-chanbot.plugin.toml) |
+| Texts in | English, German |
 
 ```toml
 [plugins]
@@ -107,6 +109,8 @@ op_accounts = "alice"
 | `check_secs` | seconds between checks (60) |
 | `protect` | protected channels; empty is all of `channels` |
 | `trusted_accounts` | accounts that may change topic and modes |
+| `language` | `en` or `de` (en) |
+| `text_*` | own words for one text: `topic`, `modes`, `ops`, `wait` |
 
 ### example-greeter
 
@@ -138,19 +142,19 @@ message = "Welcome to {channel}, {nick}! The rules are in the topic."
 
 ### greeter
 
-Welcomes newcomers once per account or nick. Stores only checksums of who was greeted. Set `channels` and `message`: the defaults are the author's.
+Welcomes newcomers once per account or nick. Stores only checksums of who was greeted.
 
 | | |
 | --- | --- |
-| Version | 1.0.0 |
+| Version | 2.0.0 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
 | Grants | `send_notice` |
 | License | MIT |
 | Maintainer | FlauschCode, [source](https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/greeter) |
-| Module name | `30-greeter` |
-| Texts in | German |
+| Download | [30-greeter.wasm](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/30-greeter.wasm) and [30-greeter.plugin.toml](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/30-greeter.plugin.toml) |
+| Texts in | English, German |
 
 ```toml
 [plugins.grants]
@@ -163,8 +167,10 @@ message = "Welcome, {nick}!"
 
 | Setting | Meaning |
 | --- | --- |
-| `channels` | channels to greet in |
+| `channels` | channels to greet in; empty is all |
 | `message` | the notice; `{nick}` and `{channel}` are filled in |
+| `language` | `en` or `de` (en) |
+| `text_*` | own words for one text: `welcome`; `message` goes before it |
 
 ### karma
 
@@ -172,15 +178,15 @@ Counts nick++ and nick--, answers !karma. Only for people who are in the channel
 
 | | |
 | --- | --- |
-| Version | 1.0.0 |
+| Version | 2.0.0 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
 | Grants | `send_message` |
 | License | MIT |
 | Maintainer | FlauschCode, [source](https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/karma) |
-| Module name | `40-karma` |
-| Texts in | German |
+| Download | [40-karma.wasm](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/40-karma.wasm) and [40-karma.plugin.toml](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/40-karma.plugin.toml) |
+| Texts in | English, German |
 
 ```toml
 [plugins]
@@ -196,22 +202,24 @@ cooldown_secs = "60"
 | Setting | Meaning |
 | --- | --- |
 | `cooldown_secs` | seconds between two votes of one person for the same nick (60) |
+| `language` | `en` or `de` (en) |
+| `text_*` | own words for one text: `nobody`, `top`, `score`, `none`, `new_score`, `self` |
 
 ### linkguard
 
-Lets only people with an account post links. Links to allowed domains and their subdomains are open to everyone.
+Lets only people with an account post links. Links to allowed domains are open to everyone. Users of linked servers are not checked: run it there, too.
 
 | | |
 | --- | --- |
-| Version | 1.0.0 |
+| Version | 2.0.0 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
 | Grants | none |
 | License | MIT |
 | Maintainer | FlauschCode, [source](https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/linkguard) |
-| Module name | `20-linkguard` |
-| Texts in | German |
+| Download | [20-linkguard.wasm](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/20-linkguard.wasm) and [20-linkguard.plugin.toml](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/20-linkguard.plugin.toml) |
+| Texts in | English, German |
 
 ```toml
 [plugins.config."20-linkguard"]
@@ -220,8 +228,11 @@ allow_domains = "example.org"
 
 | Setting | Meaning |
 | --- | --- |
-| `allow_domains` | domains anyone may link to; set your own, the default is the author's |
+| `allow_domains` | domains anyone may link to, with their subdomains (none) |
 | `channels` | channels it applies to; empty is all |
+| `language` | `en` or `de` (en) |
+| `bare_domains` | links without `https://`: `no`, `path` for those like `example.org/x`, or `all`, which also stops sentences without a space after the full stop (path) |
+| `text_*` | own words for one text: `blocked` |
 
 ### llm-assistant
 
@@ -268,15 +279,15 @@ Answers !seen with when and where somebody was last active. Never repeats what w
 
 | | |
 | --- | --- |
-| Version | 1.0.0 |
+| Version | 2.0.0 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
 | Grants | `send_message` |
 | License | MIT |
 | Maintainer | FlauschCode, [source](https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/seen) |
-| Module name | `50-seen` |
-| Texts in | German |
+| Download | [50-seen.wasm](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/50-seen.wasm) and [50-seen.plugin.toml](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/50-seen.plugin.toml) |
+| Texts in | English, German |
 
 ```toml
 [plugins]
@@ -291,7 +302,9 @@ hide_channels = "#ops, #staff"
 
 | Setting | Meaning |
 | --- | --- |
-| `hide_channels` | channels it says nothing about (#ops) |
+| `hide_channels` | channels it says nothing about, besides secret and private ones (none) |
+| `language` | `en` or `de` (en) |
+| `text_*` | own words for one text: `self`, `online`, `away`, `never`, `last`, `wrote`, `wrote_private`, `joined`, `joined_private`, `left`, `left_private`, `quit`, `renamed`, `came_as`, `there`, `ago_now`, `ago_minutes`, `ago_hours`, `ago_day`, `ago_days` |
 
 ### word-filter
 

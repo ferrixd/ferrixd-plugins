@@ -44,11 +44,11 @@ To update an entry, change `version`, `revision` and `tested` together.
 | `maintainer` | required | who answers for it: a person, project or GitHub name |
 | `source` | required | `https://` address of the source |
 | `revision` | community | the commit ID or version tag this entry describes; not a branch |
-| `abi` | required | the lowest plugin ABI it works with: `ferrixd plugin inspect` shows it (*uses*). The manifest may name a newer one, as those of `build.sh` do |
+| `abi` | required | the lowest plugin ABI it works with: `ferrixd plugin inspect` shows it (*uses*). The manifest names the same one |
 | `ferrixd` | required | the oldest ferrixd version it works with |
 | `tested` | community | the ferrixd version it was tried with |
 | `capabilities` | required | the grants it needs, `[]` for none |
-| `module` | official | the file name `build.sh` gives the module, without `.wasm` |
+| `module` | official | the file name of the module in a release, without `.wasm`; plugins run in the order of these names |
 | `language` | optional | the language of its messages, if not English |
 | `description` | required | a few sentences: what one has to know before installing it |
 | `config` | required | the `[plugins…]` tables an operator needs, as a working example |
@@ -56,9 +56,10 @@ To update an entry, change `version`, `revision` and `tested` together.
 
 ## Official plugins
 
-The ferrixd project maintains them. They live in [`crates/`](../crates), have
-unit tests and a line in [`build.sh`](../build.sh), and `scripts/smoke.py`
-starts them all in the latest ferrixd release. The examples in the
+The ferrixd project maintains them. They live in [`crates/`](../crates) and
+have unit tests. `scripts/package.py` makes their manifests from the entries
+here, and `scripts/smoke.py` starts them all in the latest ferrixd release. The
+examples in the
 [ferrixd repository](https://github.com/ferrixd/ferrixd/tree/main/examples/plugins)
 are listed too; ferrixd's own CI tests what those do.
 

@@ -1,0 +1,13 @@
+[package]
+name = "plugin-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "What the plugins of this repository share on top of the SDK"
+
+[lints]
+workspace = true
+
+[dependencies]
+ferrixd-plugin.workspace = true

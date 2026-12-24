@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 import socket
 import subprocess
 import tempfile
@@ -21,10 +20,22 @@ import time
 from pathlib import Path
 
 import catalog
+import package
 
 WASM = "wasm32-unknown-unknown"
 TIMEOUT = 20
 SERVER = ":plugins.test"
+# In place of the examples in the catalog: another language and an own text.
+CHANGES = {"plugins": {"config": {
+    "20-linkguard": {"text_blocked": "Links need an account."},
+    "50-seen": {"language": "de"},
+}}}
+# Messages with a link to a domain that is not allowed, and some without.
+LINKS = [
+    "https://evil.example/x", "see:https://evil.example/x", "foo(https://evil.example)",
+    "\x02https://evil.example/x\x02", "https://evil.example\\@example.org/", "evil.example/x",
+]
+NO_LINKS = ["file.txt", "version 1.2.3", "https://example.org/x"]
 
 
 def free_port() -> int:
@@ -83,6 +94,17 @@ def merge(into: dict, more: dict) -> dict:
     return into
 
 
+def inspect(binary: str, module: Path, entry: dict) -> None:
+    """The entry names the ABI and grants that the module really uses."""
+    command = [binary, "plugin", "inspect", "--json", str(module)]
+    shown = json.loads(subprocess.run(command, check=True, capture_output=True, text=True).stdout)
+    if shown["problems"] or shown["notes"]:
+        raise SystemExit(f"{module.name}: {shown['problems'] + shown['notes']}")
+    uses = (shown["min_abi"], sorted(shown["needs"]))
+    if uses != (entry["abi"], sorted(entry["capabilities"])):
+        raise SystemExit(f"{module.name} uses ABI and grants {uses}, not what the catalog says")
+
+
 def use(port: int) -> None:
     alice, bob = Client(port, "alice"), Client(port, "bob")
     alice.send("JOIN #lobby")
@@ -93,7 +115,21 @@ def use(port: int) -> None:
     bob.send("JOIN #lobby")
     bob.wait("Welcome, bob!")  # greeter
 
-    alice.send("PRIVMSG #lobby :see https://spam.invalid/")  # linkguard
+    dave = Client(port, "dave")  # linkguard; slowly, or antiflood is faster
+    dave.send("JOIN #lobby")
+    dave.wait(" 366 ")
+    for text in LINKS:
+        dave.send(f"PRIVMSG #lobby :{text}")
+        dave.wait("Links need an account.")
+        time.sleep(2)
+    for text in NO_LINKS:
+        dave.send(f"PRIVMSG #lobby :{text}")
+        bob.wait(f" PRIVMSG #lobby :{text}")
+        time.sleep(2)
+    if any("evil.example" in line for line in bob.log):
+        raise SystemExit("bob got a blocked link")
+
+    alice.send("PRIVMSG #lobby :see https://spam.invalid/")
     alice.wait("MSG_BLOCKED")
     alice.send("PRIVMSG #lobby :see https://www.example.org/")
     bob.wait("www.example.org")
@@ -109,7 +145,7 @@ def use(port: int) -> None:
 
     bob.send("PRIVMSG #lobby :!seen alice")  # seen
     answer = bob.wait(f"{SERVER} PRIVMSG #lobby :")
-    if "alice" not in answer:
+    if "alice ist gerade online" not in answer:
         raise SystemExit(f"not about alice: {answer}")
 
     alice.send("MODE #lobby +m")  # chanbot: the first to join is no operator
@@ -146,11 +182,11 @@ def main() -> None:
             "control": {"socket": str(work / "ctl")},
             "plugins": {"dir": str(work / "plugins")},
         }
+        package.package(plugins, work / "plugins")
         for entry in plugins:
-            crate = entry["source"].removeprefix(catalog.OWN)
-            module = catalog.REPO / "target" / WASM / "release" / f"{crate}.wasm"
-            shutil.copy(module, work / "plugins" / f"{entry['module']}.wasm")
+            inspect(binary, work / "plugins" / f"{entry['module']}.wasm", entry)
             merge(config, catalog.tomllib.loads(entry["config"]))
+        merge(config, CHANGES)
         path = work / "ferrixd.toml"
         path.write_text("".join(
             f"[{table}]\n" + "".join(f"{json.dumps(k)} = {toml(v)}\n" for k, v in values.items())

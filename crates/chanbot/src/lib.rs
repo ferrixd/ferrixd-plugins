@@ -1,56 +1,72 @@
-//! **60-chanbot** — hält die Standardkanäle offen und vergibt Ops.
+//! **60-chanbot**: holds channels open and gives operator status.
 //!
-//! ferrixd räumt einen leeren Kanal ab; ein registrierter Kanal entsteht erst
-//! beim nächsten JOIN wieder (mit gespeichertem Topic und Modi). Damit die
-//! Standardkanäle immer da sind — in `/LIST`, mit Topic, für jeden betretbar
-//! —, sitzt der Bot des Plugins (`[plugins.bots."60-chanbot"]`) dauerhaft
-//! darin. Der Server lässt ihn beim Start alle Kanäle der Bot-Konfiguration
-//! betreten; dieses Plugin prüft regelmäßig nach und holt ihn zurück, falls
-//! er gekickt wurde oder einen Kanal verlassen hat.
+//! ferrixd removes an empty channel, and a registered one comes back, with its
+//! topic and modes, at the next `JOIN`. So that the standard channels are
+//! always there, in `/LIST`, with their topic, open to everybody, the bot of
+//! this plugin (`[plugins.bots."60-chanbot"]`) stays in them. The server lets
+//! it join all channels of its configuration at the start; this plugin checks
+//! regularly and brings it back if it was kicked or left.
 //!
-//! Zusätzlich:
-//!   • **Ops nach Konto:** Wer mit einem Konto aus `op_accounts` einen der
-//!     `channels` betritt, bekommt `+o` (einen Takt später — der Hook läuft
-//!     vor dem eigentlichen JOIN). Der Gründer eines registrierten Kanals wird
-//!     von ferrixd selbst geoppt und braucht hier keinen Eintrag.
-//!   • **Einladungs-Ausnahmen:** `invex` setzt `+I`-Masken, sobald ein Kanal
-//!     existiert — Listen gehören nicht zum gespeicherten Kanalzustand und
-//!     wären nach jedem Neustart sonst weg. Format:
-//!     `"#ops ~a:konto *!*@bot.example; #anderer maske"`.
+//! Beyond that:
+//!   • **Operators by account:** whoever joins one of the `channels` with an
+//!     account in `op_accounts` gets `+o`, one tick later, because the hook runs
+//!     before the actual `JOIN`. The founder of a registered channel gets it
+//!     from ferrixd and needs no entry.
+//!   • **Invite exceptions:** `invex` sets `+I` masks as soon as a channel
+//!     exists. Before ferrixd 1.16 these lists were lost at every restart.
+//!     Format: `"#ops ~a:account *!*@bot.example; #other mask"`.
+//!   • **Protection** (`protect`, by default the `channels`): topic, operator
+//!     status and modes of these channels belong to the `trusted_accounts`, IRC
+//!     operators and bots. Others cannot change the topic and never get `+o`,
+//!     not even from a trusted person, and an operator who is not trusted can
+//!     set only `b`, `e`, `I`, `v` and `m`. Only operators may `RENAME`, for
+//!     which there is no hook, so nobody else can do that either. Whoever joins
+//!     an *empty* protected channel would create it and be its operator: that
+//!     `JOIN` is refused and the bot creates the channel; a second try some
+//!     seconds later works.
 //!
-//!   • **Schutz** (`protect`, Standard = `channels`): Topic, Op und Kanalmodi
-//!     der Standardkanäle gehören den Betreibern (`trusted_accounts`, dazu
-//!     IRC-Operatoren und Bots). Andere können das Topic nicht ändern, bekommen
-//!     kein `+o` — auch nicht von einem Betreiber —, und ein Op, der keiner ist,
-//!     darf nur `b`/`e`/`I`/`v`/`m` setzen. Weil `RENAME` nur Ops dürfen (und es
-//!     dafür keinen Hook gibt), kann damit auch niemand sonst umbenennen. Wer
-//!     einen *leeren* geschützten Kanal betreten will, würde ihn neu anlegen und
-//!     automatisch Op werden: dieser JOIN wird abgewiesen und der Bot legt den
-//!     Kanal zuerst an (ein zweiter Versuch Sekunden später klappt).
-//!
-//! Einstellungen: `nick` (wie in `[plugins.bots]`), `channels`, `op_accounts`,
-//! `invex`, `check_secs` (Nachprüfung, Standard 60), `protect`,
-//! `trusted_accounts`.
-//! Rechte: `bot`, `mode`. Braucht `[plugins] tick_secs` > 0.
+//! Settings: `nick` (as in `[plugins.bots]`), `channels`, `op_accounts`,
+//! `invex`, `check_secs` (60), `protect`, `trusted_accounts`, `language`,
+//! `text_*`. Grants: `bot`, `mode`. Needs `[plugins] tick_secs` above 0.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 
-use ferrix_sdk as fx;
+use ferrixd_plugin::{self as fx, Json, Verdict};
+use plugin_common::{Text, account_of, config_list, config_num, fold, is_privileged};
 
-fx::export_alloc!();
+const TOPIC: Text = Text {
+    key: "topic",
+    en: "Only the staff can change the topic of this channel.",
+    de: "Das Topic der Standardkanäle pflegen die Betreiber.",
+};
+const MODES: Text = Text {
+    key: "modes",
+    en: "Only the staff can change the modes and operators of this channel.",
+    de: "Kanalmodi und Ops der Standardkanäle verwalten die Betreiber.",
+};
+const OPS: Text = Text {
+    key: "ops",
+    en: "Only accounts of the staff can be operators of this channel.",
+    de: "Op gibt es in den Standardkanälen nur für Betreiber-Konten.",
+};
+const WAIT: Text = Text {
+    key: "wait",
+    en: "The channel is being set up. Please join again in a few seconds.",
+    de: "Der Kanal wird gerade bereitgestellt – bitte in ein paar Sekunden erneut betreten.",
+};
 
-/// Höchstens so viele Aktionen je Hook-Aufruf (Host-Grenze: 4).
+/// The server takes no more actions per call.
 const ACTIONS_PER_CALL: usize = 4;
 const MAX_PENDING: usize = 64;
 
 #[derive(Default)]
 struct State {
-    /// (Kanal, Nick), die beim nächsten Takt `+o` bekommen.
+    /// Channel and nick of those who get `+o` at the next tick.
     pending_ops: Vec<(String, String)>,
-    /// Kanäle, deren `+I`-Masken in diesem Serverlauf gesetzt sind.
+    /// Channels whose `+I` masks were set since the server started.
     invex_done: HashSet<String>,
-    /// Takte seit der letzten Nachprüfung (`None` = noch nie geprüft).
+    /// Ticks since the last check (`None`: there was none).
     since_check: Option<i64>,
 }
 
@@ -58,7 +74,7 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-/// `"#ops a b; #x c"` → `[("#ops", ["a","b"]), ("#x", ["c"])]`, Kanal klein.
+/// `"#ops a b; #x c"` → `[("#ops", ["a","b"]), ("#x", ["c"])]`.
 fn parse_invex(raw: &str) -> Vec<(String, Vec<String>)> {
     raw.split(';')
         .filter_map(|entry| {
@@ -68,39 +84,40 @@ fn parse_invex(raw: &str) -> Vec<(String, Vec<String>)> {
                 return None;
             }
             let masks: Vec<String> = words.take(8).map(str::to_owned).collect();
-            (!masks.is_empty()).then(|| (fx::fold(channel), masks))
+            (!masks.is_empty()).then(|| (fold(channel), masks))
         })
         .collect()
 }
 
 fn is_member(channel: &str, nick: &str) -> Option<bool> {
     let members = fx::channel_members(channel)?;
-    let nick = fx::fold(nick);
-    Some(members.iter().any(|m| fx::fold(m) == nick))
+    let nick = fold(nick);
+    Some(members.iter().any(|m| fold(m) == nick))
 }
 
 fn protected(channel: &str) -> bool {
-    let list = fx::config_list("protect", "");
-    let list = if list.is_empty() { fx::config_list("channels", "") } else { list };
-    list.contains(&fx::fold(channel))
+    let mut list = config_list("protect");
+    if list.is_empty() {
+        list = config_list("channels");
+    }
+    list.contains(&fold(channel))
 }
 
-/// Betreiber: Konto in `trusted_accounts`, IRC-Operator oder Bot.
-fn trusted_info(info: Option<&serde_json::Value>) -> bool {
+/// The staff: an account in `trusted_accounts`, an IRC operator or a bot.
+fn trusted_info(info: Option<&Json>) -> bool {
     let Some(info) = info else { return false };
-    if fx::is_privileged(info) {
+    if is_privileged(info) {
         return true;
     }
-    fx::account_of(info)
-        .is_some_and(|a| fx::config_list("trusted_accounts", "").contains(&fx::fold(&a)))
+    account_of(info).is_some_and(|a| config_list("trusted_accounts").contains(&fold(&a)))
 }
 
 fn trusted(nick: &str) -> bool {
     trusted_info(fx::user_info(nick).as_ref())
 }
 
-/// Ziele von `+o` in einem Modus-String (`"+ov-b a b c"` → `["a"]`).
-/// `remove_o` = irgendwo `-o`; `others` = Flags außerhalb von `b e I v m o`.
+/// Whom a mode change gives `+o` (`"+ov-b a b c"` → `["a"]`), whether it
+/// takes `o` from somebody, and whether it has others than `b e I v m o`.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ModeChange {
     op_targets: Vec<String>,
@@ -146,135 +163,137 @@ fn parse_modes(raw: &str) -> ModeChange {
     out
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_topic(ptr: i32, len: i32) -> i32 {
-    let Some(event) = fx::payload(ptr, len) else { return 0 };
-    if !protected(fx::field(&event, "channel")) || trusted(fx::field(&event, "nick")) {
-        return 0;
+fx::hook!(ferrix_on_topic, |ev| {
+    if !protected(ev.str("channel")) || trusted(ev.str("nick")) {
+        return Verdict::Allow;
     }
-    fx::set_reason("Das Topic der Standardkanäle pflegen die Betreiber.");
-    1
-}
+    fx::set_reason(&TOPIC.get());
+    Verdict::Block
+});
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_mode(ptr: i32, len: i32) -> i32 {
-    let Some(event) = fx::payload(ptr, len) else { return 0 };
-    if !protected(fx::field(&event, "channel")) {
-        return 0;
+fx::hook!(ferrix_on_mode, |ev| {
+    if !protected(ev.str("channel")) {
+        return Verdict::Allow;
     }
-    let change = parse_modes(fx::field(&event, "modes"));
-    if !trusted(fx::field(&event, "nick")) && (change.others || change.remove_o) {
-        fx::set_reason("Kanalmodi und Ops der Standardkanäle verwalten die Betreiber.");
-        return 1;
+    let change = parse_modes(ev.str("modes"));
+    if (change.others || change.remove_o) && !trusted(ev.str("nick")) {
+        fx::set_reason(&MODES.get());
+        return Verdict::Block;
     }
     if change.op_targets.iter().any(|t| !trusted(t)) {
-        fx::set_reason("Op gibt es in den Standardkanälen nur für Betreiber-Konten.");
-        return 1;
+        fx::set_reason(&OPS.get());
+        return Verdict::Block;
     }
-    0
-}
+    Verdict::Allow
+});
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_join(ptr: i32, len: i32) -> i32 {
-    let Some(event) = fx::payload(ptr, len) else { return 0 };
-    let nick = fx::field(&event, "nick");
-    let channel = fx::field(&event, "channel");
+fx::hook!(ferrix_on_join, |ev| {
+    let (nick, channel) = (ev.str("nick"), ev.str("channel"));
     let info = fx::user_info(nick);
 
-    // Leerer geschützter Kanal: wer ihn anlegt, wird Op — das soll der Bot sein.
+    // Whoever creates a protected channel is its operator. Be that the bot.
     if protected(channel)
         && !trusted_info(info.as_ref())
         && fx::channel_members(channel).is_none_or(|m| m.is_empty())
     {
         fx::bot_join(channel);
-        fx::set_reason("Der Kanal wird gerade bereitgestellt – bitte in ein paar Sekunden erneut betreten.");
-        fx::log(fx::WARN, &format!("chanbot: JOIN von {nick} in leeren Kanal {channel} abgewiesen, Bot springt ein"));
-        return 1;
+        fx::set_reason(&WAIT.get());
+        let line = format!("chanbot: {nick} has to wait until the bot has created {channel}");
+        fx::log_at(fx::Level::Warn, &line);
+        return Verdict::Block;
     }
 
-    if !fx::config_list("channels", "").contains(&fx::fold(channel)) {
-        return 0;
+    let account = info.as_ref().and_then(account_of);
+    let op = config_list("channels").contains(&fold(channel))
+        && account.is_some_and(|a| config_list("op_accounts").contains(&fold(&a)));
+    if op {
+        STATE.with_borrow_mut(|state| {
+            let item = (channel.to_owned(), nick.to_owned());
+            if state.pending_ops.len() < MAX_PENDING && !state.pending_ops.contains(&item) {
+                state.pending_ops.push(item);
+            }
+        });
     }
-    let Some(account) = info.as_ref().and_then(fx::account_of) else { return 0 };
-    if !fx::config_list("op_accounts", "").contains(&fx::fold(&account)) {
-        return 0;
-    }
-    STATE.with_borrow_mut(|state| {
-        let item = (channel.to_owned(), nick.to_owned());
-        if state.pending_ops.len() < MAX_PENDING && !state.pending_ops.contains(&item) {
-            state.pending_ops.push(item);
-        }
-    });
-    0
-}
+    Verdict::Allow
+});
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_timer(_ptr: i32, _len: i32) -> i32 {
-    let mut budget = ACTIONS_PER_CALL;
-
-    // 1. Vorgemerkte Ops — nur, wer inzwischen wirklich im Kanal ist.
+/// Give `+o` to those who are in the channel by now.
+fn give_ops(budget: &mut usize) {
     let due: Vec<(String, String)> = STATE.with_borrow_mut(|state| {
-        let n = state.pending_ops.len().min(budget);
+        let n = state.pending_ops.len().min(*budget);
         state.pending_ops.drain(..n).collect()
     });
     for (channel, nick) in due {
-        if is_member(&channel, &nick) == Some(true) && fx::set_mode(&channel, &format!("+o {nick}")) {
-            budget -= 1;
-            fx::log(fx::INFO, &format!("chanbot: +o {nick} in {channel}"));
+        if is_member(&channel, &nick) == Some(true) && fx::set_mode(&channel, &format!("+o {nick}"))
+        {
+            *budget -= 1;
+            fx::log(&format!("chanbot: +o {nick} in {channel}"));
         }
     }
+}
 
-    // 2. Nachprüfung im Abstand von `check_secs` (Takt = `tick_secs`, meist 1 s).
-    let check_every = fx::config_num("check_secs", 60).clamp(5, 3600);
-    let due_check = STATE.with_borrow_mut(|state| {
-        let ticks = state.since_check.map_or(check_every, |t| t + 1);
-        if ticks >= check_every {
-            state.since_check = Some(0);
-            true
-        } else {
-            state.since_check = Some(ticks);
-            false
-        }
-    });
-    if !due_check || budget == 0 {
-        return 0;
-    }
-
-    // 2a. +I-Masken für existierende Kanäle (einmal je Serverlauf).
+/// Set the `+I` masks of channels that exist, once since the server started.
+/// `false` if some are left for the next tick.
+fn set_exceptions(budget: &mut usize) -> bool {
     for (channel, masks) in parse_invex(&fx::config_or("invex", "")) {
-        if budget == 0 {
-            break;
-        }
         let done = STATE.with_borrow(|state| state.invex_done.contains(&channel));
         if done || fx::channel_info(&channel).is_none() {
             continue;
         }
+        if *budget == 0 {
+            return false;
+        }
         let flags = format!("+{}", "I".repeat(masks.len()));
         if fx::set_mode(&channel, &format!("{flags} {}", masks.join(" "))) {
-            budget -= 1;
-            STATE.with_borrow_mut(|state| state.invex_done.insert(channel.clone()));
-            fx::log(fx::INFO, &format!("chanbot: {flags} in {channel} gesetzt"));
+            *budget -= 1;
+            fx::log(&format!("chanbot: {flags} in {channel}"));
+            STATE.with_borrow_mut(|state| state.invex_done.insert(channel));
         }
     }
+    true
+}
 
-    // 2b. Bot zurück in jeden Kanal, in dem er fehlt.
+/// Bring the bot back to every channel it is missing in. `false` if some are
+/// left for the next tick.
+fn bring_bot(budget: &mut usize) -> bool {
     let bot = fx::config_or("nick", "");
     if bot.is_empty() {
-        return 0;
+        return true;
     }
-    for channel in fx::config_list("channels", "") {
-        if budget == 0 {
-            // Rest beim nächsten Takt.
-            STATE.with_borrow_mut(|state| state.since_check = Some(check_every));
-            break;
+    for channel in config_list("channels") {
+        if is_member(&channel, &bot) == Some(true) {
+            continue;
         }
-        if is_member(&channel, &bot) != Some(true) && fx::bot_join(&channel) {
-            budget -= 1;
-            fx::log(fx::INFO, &format!("chanbot: Bot betritt {channel}"));
+        if *budget == 0 {
+            return false;
+        }
+        if fx::bot_join(&channel) {
+            *budget -= 1;
+            fx::log(&format!("chanbot: the bot joins {channel}"));
         }
     }
-    0
+    true
 }
+
+fx::hook!(ferrix_on_timer, |_ev| {
+    let mut budget = ACTIONS_PER_CALL;
+    give_ops(&mut budget);
+
+    // The rest every `check_secs` ticks; `tick_secs` is usually 1.
+    let every = config_num("check_secs", 60).clamp(5, 3600);
+    let due = STATE.with_borrow_mut(|state| {
+        let ticks = state.since_check.map_or(every, |t| t + 1);
+        state.since_check = Some(if ticks >= every { 0 } else { ticks });
+        ticks >= every
+    });
+    if due {
+        let masks_set = set_exceptions(&mut budget);
+        let bot_there = bring_bot(&mut budget);
+        if !(masks_set && bot_there) {
+            STATE.with_borrow_mut(|state| state.since_check = Some(every));
+        }
+    }
+});
 
 #[cfg(test)]
 mod tests {
@@ -284,20 +303,30 @@ mod tests {
     fn mode_parsing() {
         assert_eq!(
             parse_modes("+ov-b ada bob *!*@x"),
-            ModeChange { op_targets: vec!["ada".into()], remove_o: false, others: false }
+            ModeChange {
+                op_targets: vec!["ada".into()],
+                remove_o: false,
+                others: false
+            }
         );
         assert!(parse_modes("-t").others);
         assert!(parse_modes("+l 5").others);
         assert!(parse_modes("-o ada").remove_o);
         assert_eq!(parse_modes("+bm *!*@y"), ModeChange::default());
-        assert_eq!(parse_modes("+vo ada bob").op_targets, vec!["bob".to_owned()]);
+        assert_eq!(
+            parse_modes("+vo ada bob").op_targets,
+            vec!["bob".to_owned()]
+        );
     }
 
     #[test]
     fn invex_parsing() {
         assert_eq!(
-            parse_invex("#Ops ~a:josun *!*@bot.x; ; kein-kanal a; #leer"),
-            vec![("#ops".to_owned(), vec!["~a:josun".to_owned(), "*!*@bot.x".to_owned()])]
+            parse_invex("#Ops ~a:ada *!*@bot.x; ; no-channel a; #empty"),
+            vec![(
+                "#ops".to_owned(),
+                vec!["~a:ada".to_owned(), "*!*@bot.x".to_owned()]
+            )]
         );
         assert_eq!(parse_invex("#a 1 2 3 4 5 6 7 8 9")[0].1.len(), 8);
     }

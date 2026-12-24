@@ -1,21 +1,24 @@
 name = "linkguard"
 summary = "Lets only people with an account post links"
 kind = "official"
-version = "1.0.0"
+version = "2.0.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/linkguard"
 module = "20-linkguard"
-language = "German"
+language = "English, German"
 abi = 3
 ferrixd = "1.4.0"
 capabilities = []
 description = """
-Links to allowed domains and their subdomains are open to everyone."""
+Links to allowed domains are open to everyone. Users of linked servers are not checked: run it there, too."""
 config = '''
 [plugins.config."20-linkguard"]
 allow_domains = "example.org"'''
 
 [settings]
-allow_domains = "domains anyone may link to; set your own, the default is the author's"
+allow_domains = "domains anyone may link to, with their subdomains (none)"
 channels = "channels it applies to; empty is all"
+language = "`en` or `de` (en)"
+bare_domains = "links without `https://`: `no`, `path` for those like `example.org/x`, or `all`, which also stops sentences without a space after the full stop (path)"
+"text_*" = "own words for one text: `blocked`"

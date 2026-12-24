@@ -6,7 +6,7 @@
 
 Each plugin is one file in catalog/; catalog/README.md explains the fields.
 The entries between the two markers in CATALOG.md are made from them. The
-plugins of this repository are also compared with Cargo.toml and build.sh.
+plugins of this repository are also compared with their source.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ PAGE = REPO / "CATALOG.md"
 ABI = CATALOG / "plugin-abi.json"
 OWN = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/"
 EXAMPLES = "https://github.com/ferrixd/ferrixd/tree/main/examples/plugins/"
+DOWNLOAD = "https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/"
 BEGIN, END = "<!-- catalog:begin (scripts/catalog.py --write) -->", "<!-- catalog:end -->"
 
 REQUIRED = {
@@ -139,29 +140,43 @@ def check_kind(entry: dict, config: dict) -> list[str]:
     return problems
 
 
-def built() -> dict[str, tuple[str, list[str]]]:
-    """What build.sh makes: crate -> (module name, capabilities)."""
-    lines = re.findall(r'^  "([^|"]+)\|([^|"]+)\|([^|"]*)\|[^"]*"$', (REPO / "build.sh").read_text(), re.M)
-    return {crate: (module, [c for c in caps.split(",") if c]) for module, crate, caps in lines}
+def built() -> list[str]:
+    """The crates that are plugins, not libraries for them."""
+    crates = {path.parent.name: tomllib.loads(path.read_text()) for path in CRATES.glob("*/Cargo.toml")}
+    return sorted(name for name, crate in crates.items() if "cdylib" in crate.get("lib", {}).get("crate-type", []))
+
+
+def crate_of(entry: dict) -> str:
+    return entry["source"].removeprefix(OWN)
+
+
+def said(crate: str) -> dict[str, set[str]]:
+    """What the source of a plugin says: the module name, which begins its
+    first comment, and the keys of its texts."""
+    source = (CRATES / crate / "src" / "lib.rs").read_text()
+    texts = re.findall(r'^    (?:key: |[A-Z_]+ )"(\w+)"', source, re.M)
+    return {"module": set(re.findall(r"\A//! \*\*([\w-]+)\*\*:", source)), "texts": set(texts)}
 
 
 def check_official(entry: dict, config: dict) -> list[str]:
     """An official plugin is one of this repository or an example of ferrixd."""
     if entry["source"].startswith(EXAMPLES):
         return []
-    crate = entry["source"].removeprefix(OWN)
+    crate = crate_of(entry)
     if not entry["source"].startswith(OWN) or crate not in built():
-        return ["an official plugin is in crates/ and build.sh, or an example of ferrixd"]
+        return ["an official plugin is in crates/, or an example of ferrixd"]
     package = tomllib.loads((REPO / "Cargo.toml").read_text())["workspace"]["package"]
-    module, capabilities = built()[crate]
+    source = said(crate)
+    module = "".join(source["module"])
     expected = {"version": package["version"], "license": package["license"], "module": module}
     problems = [
         f"`{key}` is {entry.get(key)!r}, the repository says {value!r}"
         for key, value in expected.items()
         if entry.get(key) != value
     ]
-    if sorted(entry["capabilities"]) != sorted(capabilities):
-        problems.append(f"`capabilities` are {entry['capabilities']}, build.sh says {capabilities}")
+    documented = entry.get("settings", {}).get("text_*", "")
+    if missing := sorted(key for key in source["texts"] if f"`{key}`" not in documented):
+        problems.append(f"the setting `text_*` does not name {missing}")
     if modules(config) != [module]:
         problems.append(f"`config` is for {modules(config)}, the module is called {module}")
     return problems
@@ -212,7 +227,8 @@ def render_entry(entry: dict) -> list[str]:
         ("Maintainer", f"{entry['maintainer']}, {source}"),
     ]
     if "module" in entry:
-        facts.append(("Module name", f"`{entry['module']}`"))
+        links = [f"[{entry['module']}{end}]({DOWNLOAD}{entry['module']}{end})" for end in (".wasm", ".plugin.toml")]
+        facts.append(("Download", " and ".join(links)))
     if "language" in entry:
         facts.append(("Texts in", entry["language"]))
     lines = [f"### {entry['name']}", "", f"{entry['summary']}. {' '.join(entry['description'].split())}", ""]

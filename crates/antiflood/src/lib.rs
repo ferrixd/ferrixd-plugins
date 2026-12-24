@@ -1,28 +1,50 @@
-//! **10-antiflood** — bremst Nachrichtenfluten in Kanälen.
+//! **10-antiflood**: slows down floods in channels.
 //!
-//! Zwei Regeln, je Nick über alle Kanäle hinweg (Flut über mehrere Kanäle ist
-//! auch Flut):
+//! Two rules, per nick and over all channels together, because a flood over
+//! several channels is one, too:
 //!
-//!   • Rate: mehr als `max_messages` Nachrichten in `window_secs` Sekunden.
-//!   • Wiederholung: derselbe Text zum `repeat_limit`-ten Mal in Folge
-//!     innerhalb von `repeat_window_secs`.
+//!   • Rate: more than `max_messages` messages in `window_secs` seconds.
+//!   • Repetition: the same text for the `repeat_limit`-th time in a row within
+//!     `repeat_window_secs`.
 //!
-//! Eine geblockte Nachricht wird nicht zugestellt und landet nicht in der
-//! Historie; der Absender bekommt einen Hinweis. Wer weitermacht, sammelt
-//! Verwarnungen (höchstens eine je 5 s); bei `strikes_to_kick` Verwarnungen
-//! in `strike_window_secs` folgt ein Kick aus dem Kanal. Operatoren und Bots
-//! sind ausgenommen.
+//! A blocked message is neither delivered nor stored, and the sender is told.
+//! Whoever goes on collects strikes, at most one every 5 s; `strikes_to_kick`
+//! of them within `strike_window_secs` lead to a kick. Operators and bots are
+//! exempt.
 //!
-//! Rechte: `send_notice` (erste Verwarnung), `kick`.
+//! More settings: `language`, `text_*`. Grants: `send_notice` (at the first
+//! strike), `kick`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
-use ferrix_sdk as fx;
+use ferrixd_plugin::{self as fx, Verdict};
+use plugin_common::{Text, config_num, fnv64, fold, is_privileged};
 
-fx::export_alloc!();
+const RATE: Text = Text {
+    key: "rate",
+    en: "Slower please: too many messages in a short time.",
+    de: "Langsam bitte – zu viele Nachrichten in kurzer Zeit.",
+};
+const REPEAT: Text = Text {
+    key: "repeat",
+    en: "Please do not repeat the same message.",
+    de: "Bitte nicht dieselbe Nachricht wiederholen.",
+};
+const WARNING: Text = Text {
+    key: "warning",
+    en: "Your messages are being blocked (too fast, or repeated). \
+         If you go on, you will be removed from the channel.",
+    de: "Hinweis: Deine Nachrichten werden gerade blockiert (zu schnell oder wiederholt). \
+         Wer weitermacht, fliegt aus dem Kanal.",
+};
+const KICK: Text = Text {
+    key: "kick",
+    en: "Flood, a little slower please",
+    de: "Flood – bitte etwas langsamer",
+};
 
-/// Einstellungen (aus `[plugins.config."10-antiflood"]`).
+/// The settings in `[plugins.config."10-antiflood"]`.
 #[derive(Clone, Copy)]
 struct Limits {
     max_messages: usize,
@@ -36,18 +58,18 @@ struct Limits {
 impl Limits {
     fn load() -> Self {
         Self {
-            max_messages: fx::config_num("max_messages", 6).clamp(2, 100) as usize,
-            window_ms: fx::config_num("window_secs", 8).clamp(1, 600) * 1000,
-            repeat_limit: fx::config_num("repeat_limit", 3).clamp(2, 50) as u32,
-            repeat_window_ms: fx::config_num("repeat_window_secs", 60).clamp(1, 3600) * 1000,
-            strikes_to_kick: fx::config_num("strikes_to_kick", 3).clamp(0, 50) as usize,
-            strike_window_ms: fx::config_num("strike_window_secs", 300).clamp(10, 86_400) * 1000,
+            max_messages: config_num("max_messages", 6).clamp(2, 100) as usize,
+            window_ms: config_num("window_secs", 8).clamp(1, 600) * 1000,
+            repeat_limit: config_num("repeat_limit", 3).clamp(2, 50) as u32,
+            repeat_window_ms: config_num("repeat_window_secs", 60).clamp(1, 3600) * 1000,
+            strikes_to_kick: config_num("strikes_to_kick", 3).clamp(0, 50) as usize,
+            strike_window_ms: config_num("strike_window_secs", 300).clamp(10, 86_400) * 1000,
         }
     }
 }
 
-/// Mindestabstand zwischen zwei Verwarnungen — eine Flut aus 20 Zeilen in
-/// einer Sekunde soll nicht sofort zum Kick führen.
+/// Least time between two strikes: 20 lines in one second must not lead to a
+/// kick at once.
 const STRIKE_SPACING_MS: i64 = 5_000;
 
 #[derive(Default)]
@@ -61,26 +83,38 @@ struct Track {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Verdict {
+enum Judgement {
     Allow,
-    /// Blockieren; `strike` = neue Verwarnung, `kick` = jetzt rauswerfen.
-    Block { rate: bool, strike: usize, kick: bool },
+    /// `strike` is the number of a new strike, or 0; `kick` is to do it now.
+    Block {
+        rate: bool,
+        strike: usize,
+        kick: bool,
+    },
 }
 
 impl Track {
-    fn judge(&mut self, limits: &Limits, now: i64, text: &str) -> Verdict {
+    fn judge(&mut self, limits: &Limits, now: i64, text: &str) -> Judgement {
         self.last_seen = now;
 
-        // Fenster der Rate-Regel nachziehen.
-        while self.times.front().is_some_and(|&t| now - t > limits.window_ms) {
+        // Forget what left the window.
+        while self
+            .times
+            .front()
+            .is_some_and(|&t| now - t > limits.window_ms)
+        {
             self.times.pop_front();
         }
         self.times.push_back(now);
         let rate = self.times.len() > limits.max_messages;
 
-        // Wiederholung: Groß/Klein und Leerraum spielen keine Rolle.
-        let normalized: String = text.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-        let hash = fx::fnv64(&normalized);
+        // Case and white space make no difference.
+        let normalized: String = text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let hash = fnv64(&normalized);
         if hash == self.last_hash && now - self.last_text_at <= limits.repeat_window_ms {
             self.repeats += 1;
         } else {
@@ -91,22 +125,39 @@ impl Track {
         let repeat = self.repeats >= limits.repeat_limit;
 
         if !rate && !repeat {
-            return Verdict::Allow;
+            return Judgement::Allow;
         }
 
-        while self.strikes.front().is_some_and(|&t| now - t > limits.strike_window_ms) {
+        while self
+            .strikes
+            .front()
+            .is_some_and(|&t| now - t > limits.strike_window_ms)
+        {
             self.strikes.pop_front();
         }
-        let new_strike = self.strikes.back().is_none_or(|&t| now - t >= STRIKE_SPACING_MS);
+        let new_strike = self
+            .strikes
+            .back()
+            .is_none_or(|&t| now - t >= STRIKE_SPACING_MS);
         if new_strike {
             self.strikes.push_back(now);
         }
-        let kick = new_strike && limits.strikes_to_kick > 0 && self.strikes.len() >= limits.strikes_to_kick;
+        let kick = new_strike
+            && limits.strikes_to_kick > 0
+            && self.strikes.len() >= limits.strikes_to_kick;
         if kick {
             self.strikes.clear();
             self.times.clear();
         }
-        Verdict::Block { rate, strike: if new_strike { self.strikes.len().max(1) } else { 0 }, kick }
+        Judgement::Block {
+            rate,
+            strike: if new_strike {
+                self.strikes.len().max(1)
+            } else {
+                0
+            },
+            kick,
+        }
     }
 }
 
@@ -119,82 +170,58 @@ fn limits() -> Limits {
     LIMITS.with_borrow_mut(|cell| *cell.get_or_insert_with(Limits::load))
 }
 
-/// Alte Einträge abräumen, damit der Speicher nicht mit jedem Besucher wächst.
+/// Forget old entries, so that memory does not grow with every visitor.
 fn prune(tracks: &mut HashMap<String, Track>, now: i64) {
     if tracks.len() > 500 {
         tracks.retain(|_, t| now - t.last_seen < 30 * 60_000);
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_message_v2(ptr: i32, len: i32) -> i32 {
-    let Some(event) = fx::payload(ptr, len) else { return 0 };
-    let nick = fx::field(&event, "source");
-    let channel = fx::field(&event, "target");
-    let text = fx::field(&event, "text");
+fx::hook!(ferrix_on_message_v2, |ev| {
+    let (nick, channel) = (ev.str("source"), ev.str("target"));
     if nick.is_empty() || !channel.starts_with(['#', '&']) {
-        return 0;
+        return Verdict::Allow;
     }
-    // Nur lokale Nutzer bewerten; Operatoren und Bots sind ausgenommen.
-    let Some(info) = fx::user_info(nick) else { return 0 };
-    if fx::is_privileged(&info) {
-        return 0;
+    // Users of this server only.
+    match fx::user_info(nick) {
+        Some(info) if !is_privileged(&info) => {}
+        _ => return Verdict::Allow,
     }
 
     let limits = limits();
     let now = fx::now_ms();
-    let verdict = TRACKS.with_borrow_mut(|tracks| {
+    let judgement = TRACKS.with_borrow_mut(|tracks| {
         prune(tracks, now);
-        tracks.entry(fx::fold(nick)).or_default().judge(&limits, now, text)
+        let track = tracks.entry(fold(nick)).or_default();
+        track.judge(&limits, now, ev.str("text"))
     });
+    let Judgement::Block { rate, strike, kick } = judgement else {
+        return Verdict::Allow;
+    };
+    fx::set_reason(&if rate { RATE } else { REPEAT }.get());
+    if kick {
+        fx::kick(channel, nick, &KICK.get());
+        let line = format!("antiflood: kicked {nick} from {channel}");
+        fx::log_at(fx::Level::Warn, &line);
+    } else if strike == 1 {
+        fx::send_notice(nick, &WARNING.get());
+    }
+    Verdict::Block
+});
 
-    match verdict {
-        Verdict::Allow => 0,
-        Verdict::Block { rate, strike, kick } => {
-            fx::set_reason(if rate {
-                "Langsam bitte – zu viele Nachrichten in kurzer Zeit."
-            } else {
-                "Bitte nicht dieselbe Nachricht wiederholen."
-            });
-            if kick {
-                fx::kick(channel, nick, "Flood – bitte etwas langsamer");
-                fx::log(fx::WARN, &format!("antiflood: {nick} aus {channel} gekickt"));
-            } else if strike == 1 {
-                fx::send_notice(
-                    nick,
-                    "Hinweis: Deine Nachrichten werden gerade blockiert (zu schnell oder wiederholt). \
-                     Wer weitermacht, fliegt aus dem Kanal.",
-                );
-            }
-            1
+// Who leaves is forgotten: it saves memory, and a session starts clean.
+fx::hook!(ferrix_on_quit, |ev| {
+    TRACKS.with_borrow_mut(|tracks| tracks.remove(&fold(ev.str("nick"))));
+});
+
+// A new nick takes the count along, or `/nick` would be a way around it.
+fx::hook!(ferrix_on_nick, |ev| {
+    TRACKS.with_borrow_mut(|tracks| {
+        if let Some(track) = tracks.remove(&fold(ev.str("old"))) {
+            tracks.insert(fold(ev.str("new")), track);
         }
-    }
-}
-
-/// Wer geht, wird vergessen (spart Speicher, kein Nachtragen über Sitzungen).
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_quit(ptr: i32, len: i32) -> i32 {
-    if let Some(event) = fx::payload(ptr, len) {
-        let nick = fx::fold(fx::field(&event, "nick"));
-        TRACKS.with_borrow_mut(|tracks| tracks.remove(&nick));
-    }
-    0
-}
-
-/// Nickwechsel nimmt den Zähler mit — sonst wäre `/nick` ein Freifahrtschein.
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_nick(ptr: i32, len: i32) -> i32 {
-    if let Some(event) = fx::payload(ptr, len) {
-        let old = fx::fold(fx::field(&event, "old"));
-        let new = fx::fold(fx::field(&event, "new"));
-        TRACKS.with_borrow_mut(|tracks| {
-            if let Some(track) = tracks.remove(&old) {
-                tracks.insert(new, track);
-            }
-        });
-    }
-    0
-}
+    });
+});
 
 #[cfg(test)]
 mod tests {
@@ -212,8 +239,8 @@ mod tests {
     #[test]
     fn normal_chat_passes() {
         let mut t = Track::default();
-        for (i, text) in ["hi", "wie gehts", "gut", "und dir"].iter().enumerate() {
-            assert_eq!(t.judge(&L, i as i64 * 2_000, text), Verdict::Allow);
+        for (i, text) in ["hi", "how are you", "fine", "and you"].iter().enumerate() {
+            assert_eq!(t.judge(&L, i as i64 * 2_000, text), Judgement::Allow);
         }
     }
 
@@ -221,19 +248,36 @@ mod tests {
     fn burst_is_blocked() {
         let mut t = Track::default();
         for i in 0..3 {
-            assert_eq!(t.judge(&L, i * 100, &format!("m{i}")), Verdict::Allow);
+            assert_eq!(t.judge(&L, i * 100, &format!("m{i}")), Judgement::Allow);
         }
-        assert_eq!(t.judge(&L, 400, "m4"), Verdict::Block { rate: true, strike: 1, kick: false });
-        // Weitere Zeile direkt danach: geblockt, aber keine zweite Verwarnung.
-        assert_eq!(t.judge(&L, 500, "m5"), Verdict::Block { rate: true, strike: 0, kick: false });
+        assert_eq!(
+            t.judge(&L, 400, "m4"),
+            Judgement::Block {
+                rate: true,
+                strike: 1,
+                kick: false
+            }
+        );
+        // One more right after it: blocked, but no second strike.
+        assert_eq!(
+            t.judge(&L, 500, "m5"),
+            Judgement::Block {
+                rate: true,
+                strike: 0,
+                kick: false
+            }
+        );
     }
 
     #[test]
     fn repeats_are_blocked_case_insensitive() {
         let mut t = Track::default();
-        assert_eq!(t.judge(&L, 0, "Kauft Gold"), Verdict::Allow);
-        assert_eq!(t.judge(&L, 10_000, "kauft   gold"), Verdict::Allow);
-        assert!(matches!(t.judge(&L, 20_000, "KAUFT GOLD"), Verdict::Block { rate: false, .. }));
+        assert_eq!(t.judge(&L, 0, "Buy gold"), Judgement::Allow);
+        assert_eq!(t.judge(&L, 10_000, "buy   gold"), Judgement::Allow);
+        assert!(matches!(
+            t.judge(&L, 20_000, "BUY GOLD"),
+            Judgement::Block { rate: false, .. }
+        ));
     }
 
     #[test]
@@ -243,13 +287,13 @@ mod tests {
         let mut now = 0;
         for i in 0..200 {
             now += 500;
-            if let Verdict::Block { kick: true, .. } = t.judge(&L, now, &format!("x{i}")) {
+            if let Judgement::Block { kick: true, .. } = t.judge(&L, now, &format!("x{i}")) {
                 kicked = true;
                 break;
             }
         }
         assert!(kicked);
-        // drei Verwarnungen mit je ≥5 s Abstand → frühestens nach ~10 s
-        assert!(now >= 10_000, "zu früh gekickt: {now}");
+        // Three strikes at least 5 s apart: after about 10 s at the earliest.
+        assert!(now >= 10_000, "kicked too early: {now}");
     }
 }

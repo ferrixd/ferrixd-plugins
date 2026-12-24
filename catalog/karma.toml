@@ -1,12 +1,12 @@
 name = "karma"
 summary = "Counts nick++ and nick--, answers !karma"
 kind = "official"
-version = "1.0.0"
+version = "2.0.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/karma"
 module = "40-karma"
-language = "German"
+language = "English, German"
 abi = 3
 ferrixd = "1.4.0"
 capabilities = ["send_message"]
@@ -24,3 +24,5 @@ cooldown_secs = "60"'''
 
 [settings]
 cooldown_secs = "seconds between two votes of one person for the same nick (60)"
+language = "`en` or `de` (en)"
+"text_*" = "own words for one text: `nobody`, `top`, `score`, `none`, `new_score`, `self`"

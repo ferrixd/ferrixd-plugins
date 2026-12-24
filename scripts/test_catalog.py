@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 """Tests of catalog.py: what an entry may not get wrong."""
 
+import hashlib
 import json
+import os
+import tempfile
 import tomllib
 import unittest
+from pathlib import Path
 
 import catalog
+import package
 
 ABI = json.loads(catalog.ABI.read_text())
 
@@ -47,7 +52,26 @@ class Entries(unittest.TestCase):
     def test_official_entries_match_the_repository(self):
         self.assertIn("the repository says", self.problems("greeter", version="9.9.9"))
         self.assertIn("the repository says", self.problems("greeter", module="31-greeter"))
-        self.assertIn("in crates/ and build.sh", self.problems("greeter", source="https://example.org/greeter"))
+        self.assertIn("an official plugin is in crates/", self.problems("greeter", source="https://example.org/greeter"))
+
+    def test_every_text_is_documented(self):
+        self.assertIn("does not name ['blocked']", self.problems("linkguard", settings={"text_*": "", "allow_domains": ""}))
+        self.assertIn("top", catalog.said("karma")["texts"])
+        self.assertIn("ago_days", catalog.said("seen")["texts"])
+
+    def test_a_package_says_what_is_in_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out, modules = Path(tmp) / "out", Path(tmp)
+            (modules / "seen.wasm").write_bytes(b"module")
+            umask = os.umask(0o077)
+            self.addCleanup(os.umask, umask)
+            files = [path.name for path in package.package([entry("seen"), entry("word-filter")], out, modules)]
+            self.assertEqual({(out / name).stat().st_mode & 0o777 for name in files[:2]}, {0o644})
+            self.assertEqual(files, ["50-seen.wasm", "50-seen.plugin.toml", "SHA256SUMS"])
+            digest = hashlib.sha256(b"module").hexdigest()
+            manifest = tomllib.loads((out / "50-seen.plugin.toml").read_text())
+            self.assertEqual((manifest["name"], manifest["sha256"]), ("50-seen", digest))
+            self.assertIn(f"{digest}  50-seen.wasm", (out / "SHA256SUMS").read_text())
 
     def test_community_entries_name_a_fixed_revision(self):
         community = {"kind": "community", "source": "https://example.org/seen", "tested": "1.14.0"}
