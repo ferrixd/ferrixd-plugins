@@ -97,7 +97,11 @@ def check_abi(entry: dict, abi: dict) -> list[str]:
         abi["levels"][str(entry["abi"])]["ferrixd"]
     ):
         problems.append(f"ferrixd {entry['ferrixd']} does not provide ABI {entry['abi']}")
-    gated = {i["capability"]: i["since"] for i in abi["imports"].values() if "capability" in i}
+    # The oldest function counts: ABI 6 added more of them to `bot` from ABI 4.
+    gated: dict[str, int] = {}
+    for i in abi["imports"].values():
+        if "capability" in i:
+            gated[i["capability"]] = min(i["since"], gated.get(i["capability"], i["since"]))
     for capability in entry["capabilities"]:
         if capability not in gated:
             problems.append(f"unknown capability {capability!r}")

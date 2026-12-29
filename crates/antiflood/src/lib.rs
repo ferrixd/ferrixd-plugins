@@ -1,48 +1,38 @@
 //! **10-antiflood**: slows down floods in channels.
 //!
-//! Two rules, per nick and over all channels together, because a flood over
-//! several channels is one, too:
+//! These rules hold per nick and over all channels together, because a flood
+//! over several channels is one, too:
 //!
 //!   • Rate: more than `max_messages` messages in `window_secs` seconds.
 //!   • Repetition: the same text for the `repeat_limit`-th time in a row within
 //!     `repeat_window_secs`.
+//!   • Mentions: more than `max_mentions` people of the channel in one message.
+//!   • Reactions: more than `max_reactions` in `window_secs`. They are dropped,
+//!     but nobody is kicked for them.
 //!
 //! A blocked message is neither delivered nor stored, and the sender is told.
 //! Whoever goes on collects strikes, at most one every 5 s; `strikes_to_kick`
-//! of them within `strike_window_secs` lead to a kick. Operators and bots are
-//! exempt.
+//! of them within `strike_window_secs` lead to a kick, and with `ban_minutes`
+//! to a ban that ends by itself. Operators and bots are exempt, and so are
+//! `exempt_accounts` and `exempt_channels`.
 //!
 //! More settings: `language`, `text_*`. Grants: `send_notice` (at the first
-//! strike), `kick`.
+//! strike), `kick`, `mode` (for the ban).
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use ferrixd_plugin::{self as fx, Verdict};
-use plugin_common::{Text, config_num, fnv64, fold, is_privileged};
+use ferrixd_plugin::{self as fx, Json, Verdict};
+use plugin_common::{account_of, config_list, config_num, fnv64, fold, is_privileged, texts};
 
-const RATE: Text = Text {
-    key: "rate",
-    en: "Slower please: too many messages in a short time.",
-    de: "Langsam bitte – zu viele Nachrichten in kurzer Zeit.",
-};
-const REPEAT: Text = Text {
-    key: "repeat",
-    en: "Please do not repeat the same message.",
-    de: "Bitte nicht dieselbe Nachricht wiederholen.",
-};
-const WARNING: Text = Text {
-    key: "warning",
-    en: "Your messages are being blocked (too fast, or repeated). \
-         If you go on, you will be removed from the channel.",
-    de: "Hinweis: Deine Nachrichten werden gerade blockiert (zu schnell oder wiederholt). \
-         Wer weitermacht, fliegt aus dem Kanal.",
-};
-const KICK: Text = Text {
-    key: "kick",
-    en: "Flood, a little slower please",
-    de: "Flood – bitte etwas langsamer",
-};
+texts! {
+    RATE "rate" "Slower please: too many messages in a short time." "Langsam bitte – zu viele Nachrichten in kurzer Zeit."
+    REPEAT "repeat" "Please do not repeat the same message." "Bitte nicht dieselbe Nachricht wiederholen."
+    MENTIONS "mentions" "Please do not mention so many people at once." "Bitte nicht so viele Leute auf einmal erwähnen."
+    REACTIONS "reactions" "Slower please: too many reactions in a short time." "Langsam bitte – zu viele Reaktionen in kurzer Zeit."
+    WARNING "warning" "Your messages are being blocked (too fast, repeated, or with too many names). If you go on, you will be removed from the channel." "Hinweis: Deine Nachrichten werden gerade blockiert (zu schnell, wiederholt oder mit zu vielen Namen). Wer weitermacht, fliegt aus dem Kanal."
+    KICK "kick" "Flood, a little slower please" "Flood – bitte etwas langsamer"
+}
 
 /// The settings in `[plugins.config."10-antiflood"]`.
 #[derive(Clone, Copy)]
@@ -53,6 +43,9 @@ struct Limits {
     repeat_window_ms: i64,
     strikes_to_kick: usize,
     strike_window_ms: i64,
+    max_mentions: usize,
+    max_reactions: usize,
+    ban_minutes: i64,
 }
 
 impl Limits {
@@ -64,6 +57,9 @@ impl Limits {
             repeat_window_ms: config_num("repeat_window_secs", 60).clamp(1, 3600) * 1000,
             strikes_to_kick: config_num("strikes_to_kick", 3).clamp(0, 50) as usize,
             strike_window_ms: config_num("strike_window_secs", 300).clamp(10, 86_400) * 1000,
+            max_mentions: config_num("max_mentions", 8).clamp(0, 500) as usize,
+            max_reactions: config_num("max_reactions", 12).clamp(0, 500) as usize,
+            ban_minutes: config_num("ban_minutes", 0).clamp(0, 43_200),
         }
     }
 }
@@ -75,6 +71,7 @@ const STRIKE_SPACING_MS: i64 = 5_000;
 #[derive(Default)]
 struct Track {
     times: VecDeque<i64>,
+    reactions: VecDeque<i64>,
     last_hash: u64,
     last_text_at: i64,
     repeats: u32,
@@ -82,31 +79,44 @@ struct Track {
     last_seen: i64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rule {
+    Rate,
+    Repeat,
+    Mentions,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum Judgement {
     Allow,
     /// `strike` is the number of a new strike, or 0; `kick` is to do it now.
     Block {
-        rate: bool,
+        rule: Rule,
         strike: usize,
         kick: bool,
     },
 }
 
-impl Track {
-    fn judge(&mut self, limits: &Limits, now: i64, text: &str) -> Judgement {
-        self.last_seen = now;
+/// Add `now` and forget what left the window. Returns how many there are.
+fn count(times: &mut VecDeque<i64>, now: i64, window_ms: i64) -> usize {
+    while times.front().is_some_and(|&t| now - t > window_ms) {
+        times.pop_front();
+    }
+    times.push_back(now);
+    times.len()
+}
 
-        // Forget what left the window.
-        while self
-            .times
-            .front()
-            .is_some_and(|&t| now - t > limits.window_ms)
-        {
-            self.times.pop_front();
-        }
-        self.times.push_back(now);
-        let rate = self.times.len() > limits.max_messages;
+impl Track {
+    /// Whether a reaction is one too many.
+    fn reaction(&mut self, limits: &Limits, now: i64) -> bool {
+        self.last_seen = now;
+        let count = count(&mut self.reactions, now, limits.window_ms);
+        limits.max_reactions > 0 && count > limits.max_reactions
+    }
+
+    fn judge(&mut self, limits: &Limits, now: i64, text: &str, mentions: usize) -> Judgement {
+        self.last_seen = now;
+        let rate = count(&mut self.times, now, limits.window_ms) > limits.max_messages;
 
         // Case and white space make no difference.
         let normalized: String = text
@@ -124,9 +134,15 @@ impl Track {
         self.last_text_at = now;
         let repeat = self.repeats >= limits.repeat_limit;
 
-        if !rate && !repeat {
+        let rule = if rate {
+            Rule::Rate
+        } else if repeat {
+            Rule::Repeat
+        } else if limits.max_mentions > 0 && mentions > limits.max_mentions {
+            Rule::Mentions
+        } else {
             return Judgement::Allow;
-        }
+        };
 
         while self
             .strikes
@@ -150,7 +166,7 @@ impl Track {
             self.times.clear();
         }
         Judgement::Block {
-            rate,
+            rule,
             strike: if new_strike {
                 self.strikes.len().max(1)
             } else {
@@ -177,35 +193,107 @@ fn prune(tracks: &mut HashMap<String, Track>, now: i64) {
     }
 }
 
+/// How many of `members` a message names.
+fn mentions(text: &str, members: &[String]) -> usize {
+    let nick = |c: char| c.is_ascii_alphanumeric() || "[]\\`_^{|}-".contains(c);
+    let words: HashSet<String> = text.split(|c| !nick(c)).map(fold).collect();
+    members.iter().filter(|m| words.contains(&fold(m))).count()
+}
+
+/// Whom the rules do not concern. Of users on other servers this one knows too
+/// little.
+fn exempt(info: Option<&Json>, channel: &str) -> bool {
+    let Some(info) = info else { return true };
+    let listed = |account: String| config_list("exempt_accounts").contains(&fold(&account));
+    is_privileged(info)
+        || config_list("exempt_channels").contains(&fold(channel))
+        || account_of(info).is_some_and(listed)
+}
+
+/// The mode that keeps somebody out for a while: by account, or by host.
+fn ban(info: &Json, minutes: i64) -> Option<String> {
+    let mask = match account_of(info) {
+        Some(account) => format!("~a:{account}"),
+        None => format!("*!*@{}", info.opt_str("host").filter(|h| !h.is_empty())?),
+    };
+    let ban = format!("~t:{minutes}:{mask}");
+    // The server takes no longer ones, and would take none of it.
+    (ban.len() <= 64).then(|| format!("+b {ban}"))
+}
+
 fx::hook!(ferrix_on_message_v2, |ev| {
     let (nick, channel) = (ev.str("source"), ev.str("target"));
     if nick.is_empty() || !channel.starts_with(['#', '&']) {
         return Verdict::Allow;
     }
-    // Users of this server only.
-    match fx::user_info(nick) {
-        Some(info) if !is_privileged(&info) => {}
-        _ => return Verdict::Allow,
-    }
+    let info = fx::user_info(nick);
+    let Some(info) = info.filter(|i| !exempt(Some(i), channel)) else {
+        return Verdict::Allow;
+    };
 
-    let limits = limits();
+    let (limits, text) = (limits(), ev.str("text"));
+    // With fewer words than that it cannot name too many.
+    let mentions = if limits.max_mentions > 0 && text.len() > 2 * limits.max_mentions {
+        mentions(text, &fx::channel_members(channel).unwrap_or_default())
+    } else {
+        0
+    };
     let now = fx::now_ms();
     let judgement = TRACKS.with_borrow_mut(|tracks| {
         prune(tracks, now);
         let track = tracks.entry(fold(nick)).or_default();
-        track.judge(&limits, now, ev.str("text"))
+        track.judge(&limits, now, text, mentions)
     });
-    let Judgement::Block { rate, strike, kick } = judgement else {
+    let Judgement::Block { rule, strike, kick } = judgement else {
         return Verdict::Allow;
     };
-    fx::set_reason(&if rate { RATE } else { REPEAT }.get());
+    let reason = match rule {
+        Rule::Rate => RATE,
+        Rule::Repeat => REPEAT,
+        Rule::Mentions => MENTIONS,
+    };
+    fx::set_reason(&reason.get());
     if kick {
+        // The ban first, or a client that comes back at once gets in.
+        let ban = (limits.ban_minutes > 0).then(|| ban(&info, limits.ban_minutes));
+        let banned = ban
+            .flatten()
+            .is_some_and(|mode| fx::set_mode(channel, &mode));
         fx::kick(channel, nick, &KICK.get());
-        let line = format!("antiflood: kicked {nick} from {channel}");
+        let what = if banned {
+            "kicked and banned"
+        } else {
+            "kicked"
+        };
+        let line = format!("antiflood: {what} {nick} from {channel}");
         fx::log_at(fx::Level::Warn, &line);
-    } else if strike == 1 {
+    } else if strike == 1 && limits.strikes_to_kick > 0 {
         fx::send_notice(nick, &WARNING.get());
     }
+    Verdict::Block
+});
+
+// Reactions. (Typing notices come here only if the server is set to that; they
+// are frequent and harmless.)
+fx::hook!(ferrix_on_tagmsg, |ev| {
+    let (nick, channel) = (ev.str("source"), ev.str("target"));
+    let reaction = !ev.get("tags").get("+draft/react").is_null();
+    if !reaction || !channel.starts_with(['#', '&']) {
+        return Verdict::Allow;
+    }
+    if exempt(fx::user_info(nick).as_ref(), channel) {
+        return Verdict::Allow;
+    }
+    let (limits, now) = (limits(), fx::now_ms());
+    let too_many = TRACKS.with_borrow_mut(|tracks| {
+        prune(tracks, now);
+        let track = tracks.entry(fold(nick)).or_default();
+        track.reaction(&limits, now)
+    });
+    if !too_many {
+        return Verdict::Allow;
+    }
+    fx::set_reason(&REACTIONS.get());
     Verdict::Block
 });
 
@@ -234,13 +322,20 @@ mod tests {
         repeat_window_ms: 60_000,
         strikes_to_kick: 3,
         strike_window_ms: 300_000,
+        max_mentions: 2,
+        max_reactions: 2,
+        ban_minutes: 0,
     };
+
+    fn judge(t: &mut Track, now: i64, text: &str) -> Judgement {
+        t.judge(&L, now, text, 0)
+    }
 
     #[test]
     fn normal_chat_passes() {
         let mut t = Track::default();
         for (i, text) in ["hi", "how are you", "fine", "and you"].iter().enumerate() {
-            assert_eq!(t.judge(&L, i as i64 * 2_000, text), Judgement::Allow);
+            assert_eq!(judge(&mut t, i as i64 * 2_000, text), Judgement::Allow);
         }
     }
 
@@ -248,21 +343,21 @@ mod tests {
     fn burst_is_blocked() {
         let mut t = Track::default();
         for i in 0..3 {
-            assert_eq!(t.judge(&L, i * 100, &format!("m{i}")), Judgement::Allow);
+            assert_eq!(judge(&mut t, i * 100, &format!("m{i}")), Judgement::Allow);
         }
         assert_eq!(
-            t.judge(&L, 400, "m4"),
+            judge(&mut t, 400, "m4"),
             Judgement::Block {
-                rate: true,
+                rule: Rule::Rate,
                 strike: 1,
                 kick: false
             }
         );
         // One more right after it: blocked, but no second strike.
         assert_eq!(
-            t.judge(&L, 500, "m5"),
+            judge(&mut t, 500, "m5"),
             Judgement::Block {
-                rate: true,
+                rule: Rule::Rate,
                 strike: 0,
                 kick: false
             }
@@ -272,12 +367,57 @@ mod tests {
     #[test]
     fn repeats_are_blocked_case_insensitive() {
         let mut t = Track::default();
-        assert_eq!(t.judge(&L, 0, "Buy gold"), Judgement::Allow);
-        assert_eq!(t.judge(&L, 10_000, "buy   gold"), Judgement::Allow);
+        assert_eq!(judge(&mut t, 0, "Buy gold"), Judgement::Allow);
+        assert_eq!(judge(&mut t, 10_000, "buy   gold"), Judgement::Allow);
         assert!(matches!(
-            t.judge(&L, 20_000, "BUY GOLD"),
-            Judgement::Block { rate: false, .. }
+            judge(&mut t, 20_000, "BUY GOLD"),
+            Judgement::Block {
+                rule: Rule::Repeat,
+                ..
+            }
         ));
+    }
+
+    #[test]
+    fn mass_mentions_are_blocked() {
+        let members = ["Ada", "bob", "c[y]", "dan"].map(str::to_owned);
+        for (text, count) in [
+            ("ada, BOB: c[y]!", 3),
+            ("@ada ada ada", 1),
+            ("adam and bobby", 0),
+        ] {
+            assert_eq!(mentions(text, &members), count, "{text}");
+        }
+        let mut t = Track::default();
+        assert_eq!(t.judge(&L, 0, "ada bob", 2), Judgement::Allow);
+        let Judgement::Block { rule, .. } = t.judge(&L, 9_000, "ada bob dan", 3) else {
+            panic!("allowed");
+        };
+        assert_eq!(rule, Rule::Mentions);
+    }
+
+    #[test]
+    fn reactions_have_their_own_limit() {
+        let mut t = Track::default();
+        let blocked = [0, 10, 20, 9_000].map(|now| t.reaction(&L, now));
+        assert_eq!(blocked, [false, false, true, false]);
+        assert_eq!(judge(&mut t, 9_001, "hi"), Judgement::Allow);
+    }
+
+    #[test]
+    fn bans_end() {
+        let user = |account: &str, host: &str| {
+            fx::json::object([("account", account.into()), ("host", host.into())])
+        };
+        let mode = |info: &Json| ban(info, 10);
+        assert_eq!(mode(&user("ada", "h.example")).unwrap(), "+b ~t:10:~a:ada");
+        assert_eq!(
+            mode(&user("", "h.example")).unwrap(),
+            "+b ~t:10:*!*@h.example"
+        );
+        // Never everybody, and never what the server would not take.
+        assert_eq!(mode(&user("", "")), None);
+        assert_eq!(mode(&user("", &"x".repeat(80))), None);
     }
 
     #[test]
@@ -287,7 +427,7 @@ mod tests {
         let mut now = 0;
         for i in 0..200 {
             now += 500;
-            if let Judgement::Block { kick: true, .. } = t.judge(&L, now, &format!("x{i}")) {
+            if let Judgement::Block { kick: true, .. } = judge(&mut t, now, &format!("x{i}")) {
                 kicked = true;
                 break;
             }

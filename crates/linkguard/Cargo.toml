@@ -13,4 +13,5 @@ crate-type = ["cdylib"]
 
 [dependencies]
 ferrixd-plugin.workspace = true
+idna.workspace = true
 plugin-common.workspace = true

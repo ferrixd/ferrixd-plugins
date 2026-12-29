@@ -1,0 +1,34 @@
+name = "remind"
+summary = "Reminds people of something later, in the channel or in private"
+kind = "official"
+version = "3.0.0"
+license = "MIT"
+maintainer = "FlauschCode"
+source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/remind"
+module = "47-remind"
+language = "English, German"
+abi = 6
+ferrixd = "1.17.0"
+capabilities = ["send_message", "bot"]
+description = """
+Private reminders are for people of this server, wait for the next login if need be, and need the bot. Without `[plugins.bots]` there is only `!remind`, for all to see. Needs `[plugins] tick_secs = 1`."""
+config = '''
+[plugins]
+tick_secs = 1
+
+[plugins.grants]
+"47-remind" = ["send_message", "bot"]
+
+[plugins.bots."47-remind"]
+nick = "remind"
+channels = ["#lobby"]
+
+[plugins.config."47-remind"]
+max_each = "5"'''
+
+[settings]
+channels = "channels it works in; empty is all"
+max_each = "reminders that one person may have (5)"
+max_days = "how far ahead they may be (30)"
+language = "`en` or `de` (en)"
+"text_*" = "own words for one text: `set`, `reminder`, `list`, `item`, `private`, `nothing`, `cancelled`, `unknown`, `usage`, `too_far`, `too_many`, `remote`, `full`"

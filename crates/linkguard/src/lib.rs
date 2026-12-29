@@ -6,22 +6,24 @@
 //! Operators and bots are exempt, and so are users of other servers, because
 //! this server knows too little about them.
 //!
+//! Domains in `block_domains`, with their subdomains, are closed to everybody,
+//! also with an account; operators and bots can still name them. Topics are
+//! checked like messages, and private messages too if the server shows them to
+//! plugins (`[plugins] expose_private_messages`).
+//!
 //! A link is what common clients make clickable, and its host is read the way
 //! browsers do it: `https://a.example\@b.example/` leads to `a.example`.
 //!
-//! Settings: `allow_domains`, `channels` (empty: all), `bare_domains`,
-//! `language`, `text_blocked`. Grants: none, it only blocks.
+//! Settings: `allow_domains`, `block_domains`, `channels` (empty: all),
+//! `bare_domains`, `language`, `text_*`. Grants: none, it only blocks.
 
 use ferrixd_plugin::{self as fx, Verdict};
-use plugin_common::{Text, account_of, config_list, fold, is_privileged};
+use plugin_common::{account_of, config_list, in_channels, is_privileged, parse_hex, texts};
 
-const BLOCKED: Text = Text {
-    key: "blocked",
-    en: "Please log in to an account to post links: /REGISTER <account> * <password>, \
-         then log in with SASL (in the web client: create an account).",
-    de: "Links bitte nur mit Konto: /REGISTER <konto> * <passwort>, dann per SASL anmelden \
-         (im Web-Client: Konto anlegen).",
-};
+texts! {
+    BLOCKED "blocked" "Please log in to an account to post links: /REGISTER <account> * <password>, then log in with SASL (in the web client: create an account)." "Links bitte nur mit Konto: /REGISTER <konto> * <passwort>, dann per SASL anmelden (im Web-Client: Konto anlegen)."
+    DOMAIN "domain" "Links to {domain} are not welcome here." "Links zu {domain} sind hier nicht erwünscht."
+}
 
 /// Which addresses without `https://` count (`bare_domains`).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,37 @@ fn host_of(rest: &str) -> String {
         .to_owned()
 }
 
+/// `%61` → `a`
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let code = bytes.get(at + 1..at + 3).filter(|_| byte == b'%');
+        let code = code.and_then(|digits| u8::try_from(parse_hex(digits)?).ok());
+        out.push(code.unwrap_or(byte));
+        at += if code.is_some() { 3 } else { 1 };
+    }
+    out
+}
+
+/// The name that a browser looks up: `%61ds.example`, `ａｄｓ.example` and
+/// `ads。example` are all `ads.example`, and other letters become `xn--…`. What
+/// is no name for a browser stays as it is.
+fn lookup_name(host: &str) -> String {
+    // The usual ones need no tables.
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-._".contains(&c);
+    if host.bytes().all(plain) && !host.contains("xn--") {
+        return host.to_owned();
+    }
+    let decoded = percent_decode(host);
+    let name = idna::domain_to_ascii_cow(&decoded, idna::AsciiDenyList::URL);
+    name.map_or_else(
+        |_| host.to_owned(),
+        |name| name.trim_end_matches('.').to_owned(),
+    )
+}
+
 /// Everything with a scheme, wherever it stands in a word: where the `:` is,
 /// and the host.
 fn scheme_hosts(text: &str) -> Vec<(usize, String)> {
@@ -169,7 +202,8 @@ fn bare_hosts(text: &str, bare: Bare) -> Vec<String> {
 fn link_hosts(text: &str, bare: Bare) -> Vec<String> {
     let text = visible(text);
     let with_scheme = scheme_hosts(&text).into_iter().map(|(_, host)| host);
-    with_scheme.chain(bare_hosts(&text, bare)).collect()
+    let hosts = with_scheme.chain(bare_hosts(&text, bare));
+    hosts.map(|host| lookup_name(&host)).collect()
 }
 
 fn allowed(host: &str, allow: &[String]) -> bool {
@@ -179,26 +213,65 @@ fn allowed(host: &str, allow: &[String]) -> bool {
     })
 }
 
-fx::hook!(ferrix_on_message_v2, |ev| {
-    let channels = config_list("channels");
-    if !channels.is_empty() && !channels.contains(&fold(ev.str("target"))) {
+/// What is wrong with the hosts a text links to.
+#[derive(Debug, PartialEq, Eq)]
+enum Problem<'a> {
+    /// Closed to everybody.
+    Closed(&'a str),
+    /// Only for people with an account.
+    NeedsAccount,
+}
+
+fn problem<'a>(hosts: &'a [String], allow: &[String], block: &[String]) -> Option<Problem<'a>> {
+    if let Some(host) = hosts.iter().find(|h| allowed(h, block)) {
+        return Some(Problem::Closed(host));
+    }
+    let open = hosts.iter().all(|host| allowed(host, allow));
+    (!open).then_some(Problem::NeedsAccount)
+}
+
+fn check(nick: &str, text: &str) -> Verdict {
+    let hosts = link_hosts(text, Bare::load());
+    if hosts.is_empty() {
         return Verdict::Allow;
     }
-    let allow = config_list("allow_domains");
-    if link_hosts(ev.str("text"), Bare::load())
-        .iter()
-        .all(|host| allowed(host, &allow))
-    {
-        return Verdict::Allow;
-    }
-    let Some(info) = fx::user_info(ev.str("source")) else {
+    let domains = |key| -> Vec<String> {
+        let list = config_list(key);
+        list.iter().map(|domain| lookup_name(domain)).collect()
+    };
+    let (allow, block) = (domains("allow_domains"), domains("block_domains"));
+    let Some(problem) = problem(&hosts, &allow, &block) else {
         return Verdict::Allow;
     };
-    if is_privileged(&info) || account_of(&info).is_some() {
+    let info = fx::user_info(nick);
+    let Some(info) = info.filter(|i| !is_privileged(i)) else {
+        return Verdict::Allow;
+    };
+    fx::set_reason(&match problem {
+        Problem::Closed(host) => DOMAIN.fill(&[("domain", host)]),
+        Problem::NeedsAccount if account_of(&info).is_some() => return Verdict::Allow,
+        Problem::NeedsAccount => BLOCKED.get(),
+    });
+    Verdict::Block
+}
+
+fx::hook!(ferrix_on_message_v2, |ev| {
+    if !in_channels(ev.str("target")) {
         return Verdict::Allow;
     }
-    fx::set_reason(&BLOCKED.get());
-    Verdict::Block
+    check(ev.str("source"), ev.str("text"))
+});
+
+fx::hook!(ferrix_on_private_message, |ev| check(
+    ev.str("source"),
+    ev.str("text")
+));
+
+fx::hook!(ferrix_on_topic, |ev| {
+    if !in_channels(ev.str("channel")) {
+        return Verdict::Allow;
+    }
+    check(ev.str("nick"), ev.str("topic"))
 });
 
 #[cfg(test)]
@@ -280,6 +353,52 @@ mod tests {
         }
         for text in ["file.txt", "main.rs", "README.md", "1.2.3", "3.5 e.g. x"] {
             assert!(!blocked(text, Bare::All), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn closed_domains_come_first() {
+        let list =
+            |domains: &[&str]| -> Vec<String> { domains.iter().map(|d| (*d).to_owned()).collect() };
+        let (allow, block) = (list(&["ok.example"]), list(&["bad.ok.example"]));
+        for (hosts, expected) in [
+            (&["ok.example"][..], None),
+            (&[], None),
+            (&["other.example"], Some(Problem::NeedsAccount)),
+            (
+                &["other.example", "x.bad.ok.example"],
+                Some(Problem::Closed("x.bad.ok.example")),
+            ),
+        ] {
+            let hosts = list(hosts);
+            assert_eq!(problem(&hosts, &allow, &block), expected, "{hosts:?}");
+        }
+    }
+
+    #[test]
+    fn hosts_are_read_as_browsers_do() {
+        for (text, host) in [
+            ("https://ads.example/x", "ads.example"),
+            ("https://%61ds.example/x", "ads.example"),
+            ("https://%41DS%2eexample%2E/x", "ads.example"),
+            ("https://ａｄｓ.example", "ads.example"),
+            ("https://%EF%BD%81ds.example", "ads.example"),
+            ("https://ads。example", "ads.example"),
+            ("https://𝐚𝐝𝐬.example", "ads.example"),
+            ("https://a%C2%ADds.example", "ads.example"),
+            ("https://bücher.example", "xn--bcher-kva.example"),
+            ("https://xn--bcher-kva.example", "xn--bcher-kva.example"),
+            ("https://my_host.example", "my_host.example"),
+            // No names for browsers, either.
+            (
+                "https://ok.example%2f.evil.example",
+                "ok.example%2f.evil.example",
+            ),
+            ("https://100%.example", "100%.example"),
+            ("https://%ff.example", "%ff.example"),
+            ("https://[2001:db8::1]/", "2001:db8::1"),
+        ] {
+            assert_eq!(link_hosts(text, Bare::Path), [host], "{text}");
         }
     }
 

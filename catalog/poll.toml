@@ -1,0 +1,35 @@
+name = "poll"
+summary = "Runs polls in a channel, with a time limit and one vote each"
+kind = "official"
+version = "3.0.0"
+license = "MIT"
+maintainer = "FlauschCode"
+source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/poll"
+module = "48-poll"
+language = "English, German"
+abi = 6
+ferrixd = "1.17.0"
+capabilities = ["send_message", "bot"]
+description = """
+Stores checksums of who voted until the poll ends. Votes with `/vote` are seen by nobody else. Needs `[plugins] tick_secs = 1`. The bot is optional: without `[plugins.bots]`, the server itself answers the `!` commands."""
+config = '''
+[plugins]
+tick_secs = 1
+
+[plugins.grants]
+"48-poll" = ["send_message", "bot"]
+
+[plugins.bots."48-poll"]
+nick = "poll"
+channels = ["#lobby"]
+
+[plugins.config."48-poll"]
+staff = "alice"'''
+
+[settings]
+channels = "channels it works in; empty is all"
+minutes = "how long a poll takes if nothing else is said (10)"
+accounts_only = "`yes` lets only people with an account vote (no)"
+staff = "accounts that may end any poll, besides IRC operators (none)"
+language = "`en` or `de` (en)"
+"text_*" = "own words for one text: `started`, `stands`, `result`, `voted`, `no_poll`, `running`, `usage`, `too_long`, `time`, `number`, `account`, `denied`, `full`, `done`"

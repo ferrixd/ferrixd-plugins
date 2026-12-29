@@ -5,12 +5,13 @@
 //! always there, in `/LIST`, with their topic, open to everybody, the bot of
 //! this plugin (`[plugins.bots."60-chanbot"]`) stays in them. The server lets
 //! it join all channels of its configuration at the start; this plugin checks
-//! regularly and brings it back if it was kicked or left.
+//! regularly, and whenever the bot comes up, and brings it back if it was
+//! kicked or left.
 //!
 //! Beyond that:
 //!   • **Operators by account:** whoever joins one of the `channels` with an
 //!     account in `op_accounts` gets `+o`, one tick later, because the hook runs
-//!     before the actual `JOIN`. The founder of a registered channel gets it
+//!     before the actual `JOIN`. So does who logs in while being there. The founder of a registered channel gets it
 //!     from ferrixd and needs no entry.
 //!   • **Invite exceptions:** `invex` sets `+I` masks as soon as a channel
 //!     exists. Before ferrixd 1.16 these lists were lost at every restart.
@@ -25,36 +26,79 @@
 //!     `JOIN` is refused and the bot creates the channel; a second try some
 //!     seconds later works.
 //!
+//!   • **Commands:** `/op` and `/deop` give and take operator status, one's own
+//!     or somebody else's, for accounts in `op_accounts`. `/chanbot` shows what
+//!     the bot holds, for `op_accounts` and `trusted_accounts`.
+//!
 //! Settings: `nick` (as in `[plugins.bots]`), `channels`, `op_accounts`,
-//! `invex`, `check_secs` (60), `protect`, `trusted_accounts`, `language`,
-//! `text_*`. Grants: `bot`, `mode`. Needs `[plugins] tick_secs` above 0.
+//! `auto_op`, `invex`, `check_secs` (60), `protect`, `trusted_accounts`,
+//! `language`, `text_*`. Grants: `bot`, `mode`. Needs `[plugins] tick_secs` above 0.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
 
 use ferrixd_plugin::{self as fx, Json, Verdict};
-use plugin_common::{Text, account_of, config_list, config_num, fold, is_privileged};
+use plugin_common::bot::{self, Call, Command, Opt, Place, Who, Words};
+use plugin_common::{account_of, config_list, config_num, fold, is_member, is_privileged, texts};
 
-const TOPIC: Text = Text {
-    key: "topic",
-    en: "Only the staff can change the topic of this channel.",
-    de: "Das Topic der Standardkanäle pflegen die Betreiber.",
-};
-const MODES: Text = Text {
-    key: "modes",
-    en: "Only the staff can change the modes and operators of this channel.",
-    de: "Kanalmodi und Ops der Standardkanäle verwalten die Betreiber.",
-};
-const OPS: Text = Text {
-    key: "ops",
-    en: "Only accounts of the staff can be operators of this channel.",
-    de: "Op gibt es in den Standardkanälen nur für Betreiber-Konten.",
-};
-const WAIT: Text = Text {
-    key: "wait",
-    en: "The channel is being set up. Please join again in a few seconds.",
-    de: "Der Kanal wird gerade bereitgestellt – bitte in ein paar Sekunden erneut betreten.",
-};
+texts! {
+    TOPIC "topic" "Only the staff can change the topic of this channel." "Das Topic der Standardkanäle pflegen die Betreiber."
+    MODES "modes" "Only the staff can change the modes and operators of this channel." "Kanalmodi und Ops der Standardkanäle verwalten die Betreiber."
+    OPS "ops" "Only accounts of the staff can be operators of this channel." "Op gibt es in den Standardkanälen nur für Betreiber-Konten."
+    WAIT "wait" "The channel is being set up. Please join again in a few seconds." "Der Kanal wird gerade bereitgestellt – bitte in ein paar Sekunden erneut betreten."
+    DENIED "denied" "Your account may not do that here." "Dein Konto darf das hier nicht."
+    ABSENT "absent" "{nick} is not in {channel}." "{nick} ist nicht in {channel}."
+    DONE "done" "Done: {change} in {channel}." "Erledigt: {change} in {channel}."
+    FAILED "failed" "That did not work. Please try again in a minute." "Das hat nicht geklappt. Bitte versuche es in einer Minute noch einmal."
+    STATUS "status" "{channel}: {members} people, bot {bot}, {protection}." "{channel}: {members} Leute, Bot {bot}, {protection}."
+    BOT_THERE "bot_there" "there" "da"
+    BOT_MISSING "bot_missing" "missing" "fehlt"
+    PROTECTED "protected" "protected" "geschützt"
+    OPEN "open" "not protected" "nicht geschützt"
+}
+
+const WHOM: &[Opt] = &[Opt {
+    name: "nick",
+    kind: "user",
+    required: false,
+    about: Words {
+        en: "Whom? Without it, you",
+        de: "Wen? Ohne Angabe dich",
+    },
+}];
+
+const COMMANDS: &[Command] = &[
+    Command {
+        name: "op",
+        about: Words {
+            en: "Give operator status in this channel",
+            de: "Gibt Operator-Status in diesem Kanal",
+        },
+        place: Place::Quiet,
+        who: Who::Account,
+        options: WHOM,
+    },
+    Command {
+        name: "deop",
+        about: Words {
+            en: "Take operator status in this channel",
+            de: "Nimmt Operator-Status in diesem Kanal",
+        },
+        place: Place::Quiet,
+        who: Who::Account,
+        options: WHOM,
+    },
+    Command {
+        name: "chanbot",
+        about: Words {
+            en: "Show the channels that the bot holds",
+            de: "Zeigt die Kanäle, die der Bot hält",
+        },
+        place: Place::Alone,
+        who: Who::Account,
+        options: &[],
+    },
+];
 
 /// The server takes no more actions per call.
 const ACTIONS_PER_CALL: usize = 4;
@@ -62,8 +106,8 @@ const MAX_PENDING: usize = 64;
 
 #[derive(Default)]
 struct State {
-    /// Channel and nick of those who get `+o` at the next tick.
-    pending_ops: Vec<(String, String)>,
+    /// Channel, nick and account of those who get `+o` at the next tick.
+    pending_ops: Vec<(String, String, String)>,
     /// Channels whose `+I` masks were set since the server started.
     invex_done: HashSet<String>,
     /// Ticks since the last check (`None`: there was none).
@@ -87,12 +131,6 @@ fn parse_invex(raw: &str) -> Vec<(String, Vec<String>)> {
             (!masks.is_empty()).then(|| (fold(channel), masks))
         })
         .collect()
-}
-
-fn is_member(channel: &str, nick: &str) -> Option<bool> {
-    let members = fx::channel_members(channel)?;
-    let nick = fold(nick);
-    Some(members.iter().any(|m| fold(m) == nick))
 }
 
 fn protected(channel: &str) -> bool {
@@ -203,29 +241,130 @@ fx::hook!(ferrix_on_join, |ev| {
         return Verdict::Block;
     }
 
-    let account = info.as_ref().and_then(account_of);
-    let op = config_list("channels").contains(&fold(channel))
-        && account.is_some_and(|a| config_list("op_accounts").contains(&fold(&a)));
-    if op {
-        STATE.with_borrow_mut(|state| {
-            let item = (channel.to_owned(), nick.to_owned());
-            if state.pending_ops.len() < MAX_PENDING && !state.pending_ops.contains(&item) {
-                state.pending_ops.push(item);
-            }
-        });
+    if let Some(account) = info.as_ref().and_then(account_of) {
+        op_later(channel, nick, &account);
     }
     Verdict::Allow
 });
 
-/// Give `+o` to those who are in the channel by now.
+/// Whether an account gets `+o` in a channel.
+fn may_op(channel: &str, account: &str) -> bool {
+    config_list("channels").contains(&fold(channel))
+        && config_list("op_accounts").contains(&fold(account))
+}
+
+/// Give `+o` at the next tick, if the account gets it by itself.
+fn op_later(channel: &str, nick: &str, account: &str) {
+    if fx::config_or("auto_op", "yes").trim() == "no" || !may_op(channel, account) {
+        return;
+    }
+    STATE.with_borrow_mut(|state| {
+        let item = (channel.to_owned(), nick.to_owned(), account.to_owned());
+        if state.pending_ops.len() < MAX_PENDING && !state.pending_ops.contains(&item) {
+            state.pending_ops.push(item);
+        }
+    });
+}
+
+// Who logs in while being in the channel need not leave and join again.
+fx::hook!(ferrix_on_account, |ev| {
+    let nick = ev.str("nick");
+    if let Some(account) = ev.opt_str("account").filter(|a| !a.is_empty()) {
+        for channel in fx::user_channels(nick).unwrap_or_default() {
+            op_later(&channel, nick, account);
+        }
+    }
+});
+
+// --------------------------------------------------------------- commands
+
+/// `/op` and `/deop`: the change, or why there is none.
+fn change_op(call: &Call<'_>, give: bool) -> String {
+    let (channel, account) = (call.channel.unwrap_or(""), call.account.unwrap_or(""));
+    if !may_op(channel, account) {
+        return DENIED.get();
+    }
+    let nick = match call.text("nick") {
+        "" => call.source,
+        nick => nick,
+    };
+    let values = [("nick", nick), ("channel", channel)];
+    if !is_member(channel, nick) {
+        return ABSENT.fill(&values);
+    }
+    // The rule for `MODE` holds here, too, but `op_accounts` may have it.
+    if give && protected(channel) && fold(nick) != fold(call.source) && !trusted(nick) {
+        return OPS.get();
+    }
+    let change = format!("{}o {nick}", if give { '+' } else { '-' });
+    if !fx::set_mode(channel, &change) {
+        return FAILED.get();
+    }
+    fx::log(&format!("chanbot: {change} in {channel} for {account}"));
+    DONE.fill(&[("change", &change), ("channel", channel)])
+}
+
+/// One line for each channel the bot is to hold.
+fn status(account: &str) -> String {
+    let account = fold(account);
+    let staff = ["op_accounts", "trusted_accounts"];
+    if !staff.iter().any(|key| config_list(key).contains(&account)) {
+        return DENIED.get();
+    }
+    let bot = bot::nick().unwrap_or_default();
+    let lines = config_list("channels").into_iter().take(8).map(|channel| {
+        let members = fx::channel_members(&channel).unwrap_or_default();
+        let there = is_member(&channel, &bot);
+        let bot = if there { BOT_THERE } else { BOT_MISSING };
+        let protection = if protected(&channel) { PROTECTED } else { OPEN };
+        STATUS.fill(&[
+            ("channel", &channel),
+            (
+                "members",
+                &members.len().saturating_sub(there.into()).to_string(),
+            ),
+            ("bot", &bot.get()),
+            ("protection", &protection.get()),
+        ])
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+fx::hook!(ferrix_on_load, |_ev| bot::describe(COMMANDS));
+
+fx::hook!(ferrix_on_bot_command, |ev| {
+    let call = Call::read(ev);
+    call.answer(&match call.command {
+        "chanbot" => status(call.account.unwrap_or("")),
+        command => change_op(&call, command == "op"),
+    });
+});
+
+// The bot was away: look after its channels at the next tick.
+fx::hook!(ferrix_on_bot_status, |ev| {
+    bot::status(ev);
+    if bot::nick().is_some() {
+        STATE.with_borrow_mut(|state| state.since_check = None);
+    }
+});
+
+/// Whether whoever has the nick by now is still logged in to that account.
+fn still(info: Option<&Json>, account: &str) -> bool {
+    let now = info.and_then(account_of);
+    now.is_some_and(|now| fold(&now) == fold(account))
+}
+
+/// Give `+o` to those who are in the channel by now, and still who they were.
 fn give_ops(budget: &mut usize) {
-    let due: Vec<(String, String)> = STATE.with_borrow_mut(|state| {
+    let due: Vec<_> = STATE.with_borrow_mut(|state| {
         let n = state.pending_ops.len().min(*budget);
         state.pending_ops.drain(..n).collect()
     });
-    for (channel, nick) in due {
-        if is_member(&channel, &nick) == Some(true) && fx::set_mode(&channel, &format!("+o {nick}"))
-        {
+    for (channel, nick, account) in due {
+        let entitled = is_member(&channel, &nick)
+            && may_op(&channel, &account)
+            && still(fx::user_info(&nick).as_ref(), &account);
+        if entitled && fx::set_mode(&channel, &format!("+o {nick}")) {
             *budget -= 1;
             fx::log(&format!("chanbot: +o {nick} in {channel}"));
         }
@@ -256,12 +395,13 @@ fn set_exceptions(budget: &mut usize) -> bool {
 /// Bring the bot back to every channel it is missing in. `false` if some are
 /// left for the next tick.
 fn bring_bot(budget: &mut usize) -> bool {
-    let bot = fx::config_or("nick", "");
+    // The server appends `_` to the nick if it is taken.
+    let bot = bot::nick().unwrap_or_else(|| fx::config_or("nick", ""));
     if bot.is_empty() {
         return true;
     }
     for channel in config_list("channels") {
-        if is_member(&channel, &bot) == Some(true) {
+        if is_member(&channel, &bot) {
             continue;
         }
         if *budget == 0 {
@@ -298,6 +438,7 @@ fx::hook!(ferrix_on_timer, |_ev| {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fx::json;
 
     #[test]
     fn mode_parsing() {
@@ -317,6 +458,15 @@ mod tests {
             parse_modes("+vo ada bob").op_targets,
             vec!["bob".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_login_has_to_last() {
+        let logged_in = |account: &str| json::object([("account", account.into())]);
+        assert!(still(Some(&logged_in("Ada")), "ada"));
+        assert!(!still(Some(&logged_in("eve")), "ada"));
+        assert!(!still(Some(&json::object([])), "ada"));
+        assert!(!still(None, "ada"));
     }
 
     #[test]

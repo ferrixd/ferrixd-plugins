@@ -1,0 +1,39 @@
+name = "raidguard"
+summary = "Closes a channel to guests while many of them rush in"
+kind = "official"
+version = "3.0.0"
+license = "MIT"
+maintainer = "FlauschCode"
+source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/raidguard"
+module = "15-raidguard"
+language = "English, German"
+abi = 6
+ferrixd = "1.17.0"
+capabilities = ["mode", "send_notice", "bot"]
+description = """
+People with an account always get in. Netsplits and restarts of the server are no raids. Needs `[plugins] tick_secs` above 0. The bot is optional: with it, channel operators have `/lockdown` and `/unlock`."""
+config = '''
+[plugins]
+tick_secs = 1
+
+[plugins.grants]
+"15-raidguard" = ["mode", "send_notice", "bot"]
+
+[plugins.bots."15-raidguard"]
+nick = "raidguard"
+channels = ["#lobby"]
+
+[plugins.config."15-raidguard"]
+max_joins = "8"
+report_channel = "#ops"'''
+
+[settings]
+channels = "channels to watch; empty is all. The commands work in every channel"
+max_joins = "joins of guests allowed per window (8)"
+window_secs = "length of that window (15)"
+lock_minutes = "how long the channel stays closed (5)"
+mode = "what the channel gets meanwhile: `M`, `m`, `i` or `none` (M)"
+startup_secs = "no raid is seen this long after the start of the server (120)"
+report_channel = "a channel that is told, too (none)"
+language = "`en` or `de` (en)"
+"text_*" = "own words for one text: `closed`, `locked`, `unlocked`, `report`, `not_locked`, `done`, `failed`"

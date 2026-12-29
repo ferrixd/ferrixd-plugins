@@ -34,8 +34,15 @@ class Entries(unittest.TestCase):
 
     def test_versions_have_to_fit(self):
         self.assertIn("not one of", self.problems("greeter", abi=9))
-        self.assertIn("does not provide ABI 4", self.problems("chanbot", ferrixd="1.3.0"))
-        self.assertIn("needs ABI 4", self.problems("seen", capabilities=["bot"]))
+        self.assertIn("does not provide ABI 6", self.problems("chanbot", ferrixd="1.16.0"))
+        self.assertIn("needs ABI 4", self.problems("greeter", abi=3, capabilities=["bot"]))
+        # ABI 6 has more functions for bots; the capability is as old as before.
+        self.assertEqual(self.problems("chanbot", abi=4, ferrixd="1.4.0"), "")
+
+    def test_plugins_of_this_repository_name_the_current_abi(self):
+        for e in catalog.load()[0]:
+            if "module" in e:
+                self.assertEqual(e["abi"], ABI["abi"], e["name"])
 
     def test_grants_have_to_match_the_configuration(self):
         self.assertIn("`config` grants", self.problems("seen", capabilities=["send_message", "kline"]))
@@ -55,7 +62,7 @@ class Entries(unittest.TestCase):
         self.assertIn("an official plugin is in crates/", self.problems("greeter", source="https://example.org/greeter"))
 
     def test_every_text_is_documented(self):
-        self.assertIn("does not name ['blocked']", self.problems("linkguard", settings={"text_*": "", "allow_domains": ""}))
+        self.assertIn("does not name ['blocked', 'domain']", self.problems("linkguard", settings={"text_*": ""}))
         self.assertIn("top", catalog.said("karma")["texts"])
         self.assertIn("ago_days", catalog.said("seen")["texts"])
 
