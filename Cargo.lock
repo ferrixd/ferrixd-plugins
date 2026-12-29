@@ -28,9 +28,9 @@ dependencies = [
 
 [[package]]
 name = "ferrixd-plugin"
-version = "1.1.0"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "10229de0cc692bf6dee082b8592f26c0266856ede04c87567888bc45b60640b9"
+checksum = "10a631179aebe618b4e58875b1df20b0acc7cd1330c6da043c612bbabca4469d"
 
 [[package]]
 name = "greeter"

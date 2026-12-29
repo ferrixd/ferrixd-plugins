@@ -6,27 +6,9 @@
 
 use std::cell::RefCell;
 
-use ferrixd_plugin::{self as fx, Json, json};
+use ferrixd_plugin::{self as fx, BotReply, Json, json};
 
 use crate::{Text, fold};
-
-/// The new function of ABI 6. The SDK has it from 1.3 on; until that is
-/// published, it is declared here.
-#[cfg(target_arch = "wasm32")]
-mod raw {
-    #[link(wasm_import_module = "ferrix")]
-    unsafe extern "C" {
-        pub fn bot_commands(ptr: *const u8, len: i32) -> i32;
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-mod raw {
-    /// For unit tests: there is no server.
-    pub unsafe fn bot_commands(_ptr: *const u8, _len: i32) -> i32 {
-        0
-    }
-}
 
 // ----------------------------------------------------- describing commands
 
@@ -125,10 +107,7 @@ pub fn list(commands: &[Command]) -> String {
 
 /// Tell the server the commands. The server logs what is wrong with them.
 pub fn describe(commands: &[Command]) {
-    let json = list(commands);
-    // SAFETY: the pointer and the length are those of `json`, which lives
-    // longer than the call, and the server only reads.
-    unsafe { raw::bot_commands(json.as_ptr(), json.len() as i32) };
+    fx::bot_commands(&list(commands));
 }
 
 /// The hooks that every plugin with commands needs.
@@ -193,29 +172,17 @@ impl<'a> Call<'a> {
 
     /// Answer where the call came from: to all, or to the caller alone.
     pub fn answer(&self, text: &str) -> bool {
-        let json = self.answer_json(text);
-        // SAFETY: as in `describe`.
-        unsafe { fx::raw::bot_say(json.as_ptr(), json.len() as i32) == 0 }
+        fx::bot_reply(&self.reply(text))
     }
 
-    fn answer_json(&self, text: &str) -> String {
-        let mut target = self.source;
-        let mut context = None;
-        match self.channel {
-            Some(channel) if self.public => target = channel,
-            other => context = other,
-        }
-        let mut fields = vec![
-            ("target".to_owned(), target.into()),
-            ("text".to_owned(), text.into()),
-        ];
-        if let Some(msgid) = self.msgid {
-            fields.push(("reply_to".to_owned(), msgid.into()));
-        }
-        if let Some(channel) = context {
-            fields.push(("channel_context".to_owned(), channel.into()));
-        }
-        Json::Object(fields.into_iter().collect()).to_json()
+    fn reply<'b>(&'b self, text: &'b str) -> BotReply<'b> {
+        let (target, context) = match self.channel {
+            Some(channel) if self.public => (channel, None),
+            other => (self.source, other),
+        };
+        BotReply::new(target, text)
+            .reply_to(self.msgid)
+            .channel_context(context)
     }
 }
 
@@ -291,16 +258,17 @@ mod tests {
                 ("channel", channel),
                 ("msgid", "m1".into()),
             ]);
-            Json::parse(&Call::read(&event).answer_json("hi")).unwrap()
+            let call = Call::read(&event);
+            let reply = call.reply("hi");
+            assert_eq!((reply.text, reply.reply_to), ("hi", Some("m1")));
+            (
+                reply.target.to_owned(),
+                reply.channel_context.map(str::to_owned),
+            )
         };
-        let public = answer("public", "#x".into());
-        assert_eq!((public.str("target"), public.str("reply_to")), ("#x", "m1"));
-        assert!(public.get("channel_context").is_null());
+        assert_eq!(answer("public", "#x".into()), ("#x".into(), None));
         let private = answer("private", "#x".into());
-        assert_eq!(private.str("target"), "ada");
-        assert_eq!(private.str("channel_context"), "#x");
-        let pm = answer("pm", Json::Null);
-        assert_eq!(pm.str("target"), "ada");
-        assert!(pm.get("channel_context").is_null());
+        assert_eq!(private, ("ada".into(), Some("#x".into())));
+        assert_eq!(answer("pm", Json::Null), ("ada".into(), None));
     }
 }

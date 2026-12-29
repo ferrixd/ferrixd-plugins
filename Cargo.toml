@@ -9,7 +9,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-ferrixd-plugin = "1.1"
+ferrixd-plugin = "1.3"
 plugin-common = { path = "crates/common" }
 
 [workspace.lints.clippy]
