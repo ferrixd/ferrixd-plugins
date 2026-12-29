@@ -266,7 +266,7 @@ cooldown_secs = "60"
 
 ### linkguard
 
-Lets only people with an account post links, and closes domains to everybody. Links to allowed domains are open to everyone, those to blocked domains to nobody but operators. Topics are checked, too, and private messages if the server shows them to plugins. Users of linked servers are not checked: run it there, too.
+Lets only people with an account post links, and closes domains to everybody. Links to allowed domains are open to everyone, those to blocked domains to nobody but operators. Names are read as browsers do, so `%61ds.example.com` is `ads.example.com`. Topics are checked, too, and private messages if the server shows them to plugins. Users of linked servers are not checked: run it there, too.
 
 | | |
 | --- | --- |
@@ -416,7 +416,7 @@ report_channel = "#ops"
 | `startup_secs` | no raid is seen this long after the start of the server (120) |
 | `report_channel` | a channel that is told, too (none) |
 | `language` | `en` or `de` (en) |
-| `text_*` | own words for one text: `closed`, `locked`, `unlocked`, `report`, `not_locked`, `done` |
+| `text_*` | own words for one text: `closed`, `locked`, `unlocked`, `report`, `not_locked`, `done`, `failed` |
 
 ### remind
 

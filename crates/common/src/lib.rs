@@ -44,6 +44,18 @@ pub fn stored(key: &str) -> Option<String> {
     String::from_utf8(fx::kv_get(key)?).ok()
 }
 
+/// Whether somebody is in a channel. `channel_members` ends after 512 nicks, so
+/// it is asked only for people of linked servers.
+#[must_use]
+pub fn is_member(channel: &str, nick: &str) -> bool {
+    let (list, wanted) = match fx::user_channels(nick) {
+        Some(channels) => (channels, channel),
+        None => (fx::channel_members(channel).unwrap_or_default(), nick),
+    };
+    let wanted = fold(wanted);
+    list.iter().any(|entry| fold(entry) == wanted)
+}
+
 /// What a plugin keeps in memory of the store.
 pub type Loaded<T> = LocalKey<RefCell<Option<T>>>;
 
@@ -266,14 +278,20 @@ thread_local! {
 /// ferrixd carries out what a plugin wants *before* it delivers the message
 /// that led to it, so an immediate answer would stand above the question.
 /// With `[plugins] tick_secs = 1` and [`send_answers`] in `ferrix_on_timer`,
-/// it comes up to a second later, and below.
-pub fn answer(target: &str, text: &str) {
+/// it comes up to a second later, and below. `false` if too many are waiting
+/// already: then this one is lost.
+pub fn answer(target: &str, text: &str) -> bool {
     LATER.with_borrow_mut(|queue| {
-        if queue.len() < 32 {
+        let room = queue.len() < MAX_WAITING;
+        if room {
             queue.push_back((target.to_owned(), text.to_owned()));
         }
-    });
+        room
+    })
 }
+
+/// So many answers wait at most.
+pub const MAX_WAITING: usize = 32;
 
 /// The server takes no more actions per call.
 pub const ACTIONS_PER_CALL: usize = 4;
@@ -281,12 +299,17 @@ pub const ACTIONS_PER_CALL: usize = 4;
 /// Send the waiting answers, as many as the server allows in one call.
 /// Returns how many more actions this call may take.
 pub fn send_answers() -> usize {
+    ACTIONS_PER_CALL - send_some(ACTIONS_PER_CALL)
+}
+
+/// Send up to `max` of the waiting answers. Returns how many it were.
+pub fn send_some(max: usize) -> usize {
     LATER.with_borrow_mut(|queue| {
-        let n = queue.len().min(ACTIONS_PER_CALL);
+        let n = queue.len().min(max);
         for (target, text) in queue.drain(..n) {
             bot::say(&target, &text);
         }
-        ACTIONS_PER_CALL - n
+        n
     })
 }
 
@@ -351,6 +374,17 @@ mod tests {
         assert_eq!(command(" !Seen  Ada ", "!seen"), Some("Ada"));
         assert_eq!(command("!seen", "!seen"), Some(""));
         assert_eq!(command("!seenit Ada", "!seen"), None);
+    }
+
+    #[test]
+    fn answers_wait_for_their_turn() {
+        for i in 0..=MAX_WAITING {
+            assert_eq!(answer("#x", "hi"), i < MAX_WAITING);
+        }
+        assert_eq!(send_some(1), 1);
+        assert_eq!(send_answers(), 0);
+        while send_some(ACTIONS_PER_CALL) > 0 {}
+        assert_eq!(send_answers(), ACTIONS_PER_CALL);
     }
 
     #[test]

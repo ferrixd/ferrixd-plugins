@@ -39,7 +39,7 @@ use std::collections::HashSet;
 
 use ferrixd_plugin::{self as fx, Json, Verdict};
 use plugin_common::bot::{self, Call, Command, Opt, Place, Who, Words};
-use plugin_common::{account_of, config_list, config_num, fold, is_privileged, texts};
+use plugin_common::{account_of, config_list, config_num, fold, is_member, is_privileged, texts};
 
 texts! {
     TOPIC "topic" "Only the staff can change the topic of this channel." "Das Topic der Standardkanäle pflegen die Betreiber."
@@ -106,8 +106,8 @@ const MAX_PENDING: usize = 64;
 
 #[derive(Default)]
 struct State {
-    /// Channel and nick of those who get `+o` at the next tick.
-    pending_ops: Vec<(String, String)>,
+    /// Channel, nick and account of those who get `+o` at the next tick.
+    pending_ops: Vec<(String, String, String)>,
     /// Channels whose `+I` masks were set since the server started.
     invex_done: HashSet<String>,
     /// Ticks since the last check (`None`: there was none).
@@ -131,12 +131,6 @@ fn parse_invex(raw: &str) -> Vec<(String, Vec<String>)> {
             (!masks.is_empty()).then(|| (fold(channel), masks))
         })
         .collect()
-}
-
-fn is_member(channel: &str, nick: &str) -> Option<bool> {
-    let members = fx::channel_members(channel)?;
-    let nick = fold(nick);
-    Some(members.iter().any(|m| fold(m) == nick))
 }
 
 fn protected(channel: &str) -> bool {
@@ -265,7 +259,7 @@ fn op_later(channel: &str, nick: &str, account: &str) {
         return;
     }
     STATE.with_borrow_mut(|state| {
-        let item = (channel.to_owned(), nick.to_owned());
+        let item = (channel.to_owned(), nick.to_owned(), account.to_owned());
         if state.pending_ops.len() < MAX_PENDING && !state.pending_ops.contains(&item) {
             state.pending_ops.push(item);
         }
@@ -295,7 +289,7 @@ fn change_op(call: &Call<'_>, give: bool) -> String {
         nick => nick,
     };
     let values = [("nick", nick), ("channel", channel)];
-    if is_member(channel, nick) != Some(true) {
+    if !is_member(channel, nick) {
         return ABSENT.fill(&values);
     }
     // The rule for `MODE` holds here, too, but `op_accounts` may have it.
@@ -320,12 +314,15 @@ fn status(account: &str) -> String {
     let bot = bot::nick().unwrap_or_default();
     let lines = config_list("channels").into_iter().take(8).map(|channel| {
         let members = fx::channel_members(&channel).unwrap_or_default();
-        let there = members.iter().any(|m| fold(m) == fold(&bot));
+        let there = is_member(&channel, &bot);
         let bot = if there { BOT_THERE } else { BOT_MISSING };
         let protection = if protected(&channel) { PROTECTED } else { OPEN };
         STATUS.fill(&[
             ("channel", &channel),
-            ("members", &(members.len() - usize::from(there)).to_string()),
+            (
+                "members",
+                &members.len().saturating_sub(there.into()).to_string(),
+            ),
             ("bot", &bot.get()),
             ("protection", &protection.get()),
         ])
@@ -351,15 +348,23 @@ fx::hook!(ferrix_on_bot_status, |ev| {
     }
 });
 
-/// Give `+o` to those who are in the channel by now.
+/// Whether whoever has the nick by now is still logged in to that account.
+fn still(info: Option<&Json>, account: &str) -> bool {
+    let now = info.and_then(account_of);
+    now.is_some_and(|now| fold(&now) == fold(account))
+}
+
+/// Give `+o` to those who are in the channel by now, and still who they were.
 fn give_ops(budget: &mut usize) {
-    let due: Vec<(String, String)> = STATE.with_borrow_mut(|state| {
+    let due: Vec<_> = STATE.with_borrow_mut(|state| {
         let n = state.pending_ops.len().min(*budget);
         state.pending_ops.drain(..n).collect()
     });
-    for (channel, nick) in due {
-        if is_member(&channel, &nick) == Some(true) && fx::set_mode(&channel, &format!("+o {nick}"))
-        {
+    for (channel, nick, account) in due {
+        let entitled = is_member(&channel, &nick)
+            && may_op(&channel, &account)
+            && still(fx::user_info(&nick).as_ref(), &account);
+        if entitled && fx::set_mode(&channel, &format!("+o {nick}")) {
             *budget -= 1;
             fx::log(&format!("chanbot: +o {nick} in {channel}"));
         }
@@ -396,7 +401,7 @@ fn bring_bot(budget: &mut usize) -> bool {
         return true;
     }
     for channel in config_list("channels") {
-        if is_member(&channel, &bot) == Some(true) {
+        if is_member(&channel, &bot) {
             continue;
         }
         if *budget == 0 {
@@ -433,6 +438,7 @@ fx::hook!(ferrix_on_timer, |_ev| {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fx::json;
 
     #[test]
     fn mode_parsing() {
@@ -452,6 +458,15 @@ mod tests {
             parse_modes("+vo ada bob").op_targets,
             vec!["bob".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_login_has_to_last() {
+        let logged_in = |account: &str| json::object([("account", account.into())]);
+        assert!(still(Some(&logged_in("Ada")), "ada"));
+        assert!(!still(Some(&logged_in("eve")), "ada"));
+        assert!(!still(Some(&json::object([])), "ada"));
+        assert!(!still(None, "ada"));
     }
 
     #[test]

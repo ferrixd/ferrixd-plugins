@@ -11,7 +11,7 @@ abi = 6
 ferrixd = "1.17.0"
 capabilities = []
 description = """
-Links to allowed domains are open to everyone, those to blocked domains to nobody but operators. Topics are checked, too, and private messages if the server shows them to plugins. Users of linked servers are not checked: run it there, too."""
+Links to allowed domains are open to everyone, those to blocked domains to nobody but operators. Names are read as browsers do, so `%61ds.example.com` is `ads.example.com`. Topics are checked, too, and private messages if the server shows them to plugins. Users of linked servers are not checked: run it there, too."""
 config = '''
 [plugins.config."20-linkguard"]
 allow_domains = "example.org"

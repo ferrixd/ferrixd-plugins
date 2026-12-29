@@ -104,7 +104,7 @@ texts! {
 struct Sighting {
     nick: String,
     at: i64,
-    /// `msg`, `join`, `part`, `quit`, `nick` or `renamed`
+    /// `msg`, `join`, `part`, `quit`, `nick`, `renamed` or `there`
     kind: String,
     /// The channel (empty if it was not public), or the other nick for `nick`
     /// and `renamed`.
@@ -185,10 +185,36 @@ fn set_hidden(nick: &str, account: &str, hide: bool) -> String {
     let list: Vec<String> = list.iter().map(|(n, a)| format!("{n}:{a}")).collect();
     let stored = fx::kv_set(HIDDEN, list.join(","));
     if is_hidden(nick) {
-        forget(&fold(nick));
+        forget_all(nick);
     }
     let said = if stored { said } else { FULL };
     said.fill(&[("nick", nick)])
+}
+
+/// Whether a sighting of somebody else tells another nick of `key`.
+fn names(s: &Sighting, key: &str) -> bool {
+    matches!(s.kind.as_str(), "nick" | "renamed") && fold(&s.detail) == key
+}
+
+/// The sighting without the other nick: "was there".
+fn anonymous(s: Sighting) -> Sighting {
+    Sighting {
+        kind: "there".to_owned(),
+        detail: String::new(),
+        ..s
+    }
+}
+
+/// Forget somebody who hides, also where others are said to have changed to
+/// this nick or from it.
+fn forget_all(nick: &str) {
+    let hides = fold(nick);
+    forget(&hides);
+    for key in index() {
+        if let Some(s) = read(&key).filter(|s| names(s, &hides)) {
+            fx::kv_set(&format!("s:{key}"), anonymous(s).encode());
+        }
+    }
 }
 
 fn forget(key: &str) {
@@ -457,6 +483,18 @@ mod tests {
         assert_eq!(describe(&sighting("msg", ""), 0, |_| true), private);
         // Without a server there are no channels: `#x` is one that is gone.
         assert_eq!(describe(&sighting("msg", "#x"), 0, may_name), private);
+    }
+
+    #[test]
+    fn who_hides_is_not_named_elsewhere() {
+        for kind in ["nick", "renamed"] {
+            let s = sighting(kind, "Ada");
+            assert!(names(&s, "ada"));
+            assert!(!names(&s, "a|b"));
+            let said = describe(&anonymous(s), 0, |_| true);
+            assert_eq!(said, "A|b was last seen just now: was there.");
+        }
+        assert!(!names(&sighting("msg", "#ada"), "#ada"));
     }
 
     #[test]

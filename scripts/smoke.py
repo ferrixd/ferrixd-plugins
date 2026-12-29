@@ -39,6 +39,8 @@ LINKS = [
     "https://evil.example/x", "see:https://evil.example/x", "foo(https://evil.example)",
     "\x02https://evil.example/x\x02", "https://evil.example\\@example.org/", "evil.example/x",
 ]
+# To a domain closed to everybody. The last one takes the plugin the most work.
+CLOSED = ["https://%61ds.example.com/x", "xx://é.ü%61 " * 26 + "https://ａｄｓ.example.com"]
 NO_LINKS = ["file.txt", "version 1.2.3", "https://example.org/x"]
 
 
@@ -134,6 +136,10 @@ def use(port: int) -> tuple[Client, Client, Client]:
         dave.send(f"PRIVMSG #lobby :{text}")
         dave.wait("Links need an account.")
         time.sleep(2)
+    for text in CLOSED:
+        dave.send(f"PRIVMSG #lobby :{text}")
+        dave.wait("Links to ads.example.com are not welcome")
+        time.sleep(2)
     for text in NO_LINKS:
         dave.send(f"PRIVMSG #lobby :{text}")
         bob.wait(f" PRIVMSG #lobby :{text}")
@@ -190,9 +196,6 @@ def use_commands(port: int, alice: Client, bob: Client, dave: Client) -> None:
     dave.send("PRIVMSG #lobby :!rules")
     bob.wait("PRIVMSG #lobby :Be kind.")
 
-    bob.call("remind", "remind", **{"in": "10s", "text": "the smoke"})  # remind
-    bob.wait("I will remind you in 10 s")
-
     alice.call("poll", "poll", question="Tea?", answers="Yes | No")  # poll
     bob.wait("Tea? 1) Yes 2) No.")
     bob.call("poll", "vote", number=2)
@@ -201,6 +204,9 @@ def use_commands(port: int, alice: Client, bob: Client, dave: Client) -> None:
     bob.wait("Only who started the poll")
     alice.call("poll", "poll-end")
     bob.wait("Tea? No 1 (100 %), Yes 0 (0 %). Votes: 1.")
+
+    bob.call("remind", "remind", **{"in": "10s", "text": "the smoke"})  # remind
+    bob.wait("I will remind you in 10 s")
     bob.wait("bob, a reminder: the smoke")
 
     bob.call("raidguard", "lockdown")  # raidguard: by hand, for operators only

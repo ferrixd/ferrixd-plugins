@@ -186,13 +186,24 @@ fn show(name: &str) -> String {
     known.unwrap_or_else(|| UNKNOWN.fill(&[("topic", name)]))
 }
 
+/// What counts as the same answer: a topic, the list (empty), or `?` for all
+/// that there is no topic for.
+fn same(name: &str, known: impl Fn(&str) -> bool) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    topic(name)
+        .filter(|t| known(t))
+        .unwrap_or_else(|| "?".to_owned())
+}
+
 /// Whether a text may come again in a channel.
-fn may_show(channel: &str, topic: &str) -> bool {
+fn may_show(channel: &str, name: &str) -> bool {
     let cooldown = config_num("cooldown_secs", 10).clamp(0, 3_600) * 1000;
     let now = fx::now_ms();
     SHOWN.with_borrow_mut(|shown| {
         shown.retain(|_, at| now - *at < cooldown);
-        let key = (fold(channel), topic.to_lowercase());
+        let key = (fold(channel), same(name, |t| read(t).is_some()));
         if shown.contains_key(&key) {
             return false;
         }
@@ -336,5 +347,16 @@ mod tests {
         assert!(may_show("#a", "rules"));
         assert!(!may_show("#A", "Rules"));
         assert!(may_show("#b", "rules"));
+        assert!(may_show("#a", ""));
+
+        let known = |topic: &str| topic == "rules";
+        for name in ["rules", "!Rules", "!!rules"] {
+            assert_eq!(same(name, known), "rules");
+        }
+        // Else everybody could fill the memory with what does not exist.
+        for name in ["other", "a:b", "set"] {
+            assert_eq!(same(name, known), "?");
+        }
+        assert_eq!(same("", known), "");
     }
 }

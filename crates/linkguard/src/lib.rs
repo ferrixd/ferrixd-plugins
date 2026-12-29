@@ -18,7 +18,7 @@
 //! `bare_domains`, `language`, `text_*`. Grants: none, it only blocks.
 
 use ferrixd_plugin::{self as fx, Verdict};
-use plugin_common::{account_of, config_list, in_channels, is_privileged, texts};
+use plugin_common::{account_of, config_list, in_channels, is_privileged, parse_hex, texts};
 
 texts! {
     BLOCKED "blocked" "Please log in to an account to post links: /REGISTER <account> * <password>, then log in with SASL (in the web client: create an account)." "Links bitte nur mit Konto: /REGISTER <konto> * <passwort>, dann per SASL anmelden (im Web-Client: Konto anlegen)."
@@ -102,6 +102,37 @@ fn host_of(rest: &str) -> String {
         .to_owned()
 }
 
+/// `%61` → `a`
+fn percent_decode(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let code = bytes.get(at + 1..at + 3).filter(|_| byte == b'%');
+        let code = code.and_then(|digits| u8::try_from(parse_hex(digits)?).ok());
+        out.push(code.unwrap_or(byte));
+        at += if code.is_some() { 3 } else { 1 };
+    }
+    out
+}
+
+/// The name that a browser looks up: `%61ds.example`, `ａｄｓ.example` and
+/// `ads。example` are all `ads.example`, and other letters become `xn--…`. What
+/// is no name for a browser stays as it is.
+fn lookup_name(host: &str) -> String {
+    // The usual ones need no tables.
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || b"-._".contains(&c);
+    if host.bytes().all(plain) && !host.contains("xn--") {
+        return host.to_owned();
+    }
+    let decoded = percent_decode(host);
+    let name = idna::domain_to_ascii_cow(&decoded, idna::AsciiDenyList::URL);
+    name.map_or_else(
+        |_| host.to_owned(),
+        |name| name.trim_end_matches('.').to_owned(),
+    )
+}
+
 /// Everything with a scheme, wherever it stands in a word: where the `:` is,
 /// and the host.
 fn scheme_hosts(text: &str) -> Vec<(usize, String)> {
@@ -171,7 +202,8 @@ fn bare_hosts(text: &str, bare: Bare) -> Vec<String> {
 fn link_hosts(text: &str, bare: Bare) -> Vec<String> {
     let text = visible(text);
     let with_scheme = scheme_hosts(&text).into_iter().map(|(_, host)| host);
-    with_scheme.chain(bare_hosts(&text, bare)).collect()
+    let hosts = with_scheme.chain(bare_hosts(&text, bare));
+    hosts.map(|host| lookup_name(&host)).collect()
 }
 
 fn allowed(host: &str, allow: &[String]) -> bool {
@@ -200,7 +232,14 @@ fn problem<'a>(hosts: &'a [String], allow: &[String], block: &[String]) -> Optio
 
 fn check(nick: &str, text: &str) -> Verdict {
     let hosts = link_hosts(text, Bare::load());
-    let (allow, block) = (config_list("allow_domains"), config_list("block_domains"));
+    if hosts.is_empty() {
+        return Verdict::Allow;
+    }
+    let domains = |key| -> Vec<String> {
+        let list = config_list(key);
+        list.iter().map(|domain| lookup_name(domain)).collect()
+    };
+    let (allow, block) = (domains("allow_domains"), domains("block_domains"));
     let Some(problem) = problem(&hosts, &allow, &block) else {
         return Verdict::Allow;
     };
@@ -333,6 +372,33 @@ mod tests {
         ] {
             let hosts = list(hosts);
             assert_eq!(problem(&hosts, &allow, &block), expected, "{hosts:?}");
+        }
+    }
+
+    #[test]
+    fn hosts_are_read_as_browsers_do() {
+        for (text, host) in [
+            ("https://ads.example/x", "ads.example"),
+            ("https://%61ds.example/x", "ads.example"),
+            ("https://%41DS%2eexample%2E/x", "ads.example"),
+            ("https://ａｄｓ.example", "ads.example"),
+            ("https://%EF%BD%81ds.example", "ads.example"),
+            ("https://ads。example", "ads.example"),
+            ("https://𝐚𝐝𝐬.example", "ads.example"),
+            ("https://a%C2%ADds.example", "ads.example"),
+            ("https://bücher.example", "xn--bcher-kva.example"),
+            ("https://xn--bcher-kva.example", "xn--bcher-kva.example"),
+            ("https://my_host.example", "my_host.example"),
+            // No names for browsers, either.
+            (
+                "https://ok.example%2f.evil.example",
+                "ok.example%2f.evil.example",
+            ),
+            ("https://100%.example", "100%.example"),
+            ("https://%ff.example", "%ff.example"),
+            ("https://[2001:db8::1]/", "2001:db8::1"),
+        ] {
+            assert_eq!(link_hosts(text, Bare::Path), [host], "{text}");
         }
     }
 

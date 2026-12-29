@@ -19,8 +19,8 @@ use std::collections::HashMap;
 use ferrixd_plugin as fx;
 use plugin_common::bot::{Call, Command, Opt, Place, Who, Words};
 use plugin_common::{
-    answer, channel_is_public, command, config_num, fold, identity, in_channels, is_bot, is_nick,
-    send_answers, shorten, stored, texts,
+    answer, channel_is_public, command, config_num, identity, in_channels, is_bot, is_member,
+    is_nick, send_answers, shorten, stored, texts,
 };
 
 texts! {
@@ -104,21 +104,29 @@ fn parse_reason(text: &str) -> Option<String> {
     ))
 }
 
+/// The reason, if the message begins with the vote that it is for.
+fn reason_for(vote: &Vote, text: &str) -> Option<String> {
+    let first = text.split_whitespace().next().and_then(parse_vote)?;
+    parse_reason(text).filter(|_| first == *vote)
+}
+
+fn parse_vote(token: &str) -> Option<Vote> {
+    let token = token.trim_end_matches([',', '.', '!', '?', ';', ':', ')']);
+    let (nick, delta) = if let Some(n) = token.strip_suffix("++") {
+        (n, 1)
+    } else {
+        (token.strip_suffix("--")?, -1)
+    };
+    let nick = nick.trim_start_matches('@');
+    is_nick(nick).then(|| Vote {
+        nick: nick.to_owned(),
+        delta,
+    })
+}
+
 fn parse_votes(text: &str) -> Vec<Vote> {
     text.split_whitespace()
-        .filter_map(|token| {
-            let token = token.trim_end_matches([',', '.', '!', '?', ';', ':', ')']);
-            let (nick, delta) = if let Some(n) = token.strip_suffix("++") {
-                (n, 1)
-            } else {
-                (token.strip_suffix("--")?, -1)
-            };
-            let nick = nick.trim_start_matches('@');
-            is_nick(nick).then(|| Vote {
-                nick: nick.to_owned(),
-                delta,
-            })
-        })
+        .filter_map(parse_vote)
         .take(3)
         .collect()
 }
@@ -269,14 +277,11 @@ fx::hook!(ferrix_on_message_v2, |ev| {
     if fx::config_or("minus", "yes").trim() == "no" {
         votes.retain(|v| v.delta > 0);
     }
-    let members = fx::channel_members(channel).unwrap_or_default();
-    let present = |nick: &str| members.iter().any(|m| fold(m) == fold(nick));
     // Nobody of that name here: probably `c++` or the like.
-    votes.retain(|v| present(&v.nick));
-    let reason = if votes.len() == 1 && channel_is_public(channel) == Some(true) {
-        parse_reason(text)
-    } else {
-        None
+    votes.retain(|v| is_member(channel, &v.nick));
+    let reason = match &votes[..] {
+        [only] if channel_is_public(channel) == Some(true) => reason_for(only, text),
+        _ => None,
     };
     let (giver, _) = identity(source);
     let mut replies = Vec::new();
@@ -358,6 +363,17 @@ mod tests {
             ("Ada++ and so on", None),
         ] {
             assert_eq!(parse_reason(text).as_deref(), reason, "{text}");
+        }
+        let ada = Vote {
+            nick: "Ada".into(),
+            delta: 1,
+        };
+        for (text, reason) in [
+            ("@Ada++: for the patch", Some("for the patch")),
+            ("Absent++ because Ada++ helped", None),
+            ("Thanks for Ada++", None),
+        ] {
+            assert_eq!(reason_for(&ada, text).as_deref(), reason, "{text}");
         }
         let long = parse_reason(&format!("Ada++ for {}", "x".repeat(200))).unwrap();
         assert_eq!(long.chars().count(), MAX_REASON);

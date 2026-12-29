@@ -22,8 +22,8 @@ use std::cell::RefCell;
 use ferrixd_plugin as fx;
 use plugin_common::bot::{self, Call, Command, Opt, Place, Who, Words};
 use plugin_common::{
-    account_of, answer, command, config_num, fold, in_channels, is_bot, send_answers, shorten,
-    stored, texts, time, with_loaded,
+    ACTIONS_PER_CALL, account_of, answer, command, config_num, fold, in_channels, is_bot,
+    send_some, shorten, stored, texts, time, with_loaded,
 };
 
 texts! {
@@ -150,6 +150,12 @@ impl Reminder {
         stored(&format!("t:{}", self.id)).unwrap_or_default()
     }
 
+    /// Whether it goes with its owner. Nobody can tell a guest who comes back
+    /// from another one with the same nick.
+    fn is_fleeting(&self) -> bool {
+        self.account.is_empty() && self.channel.is_empty()
+    }
+
     /// Whether it belongs to somebody. An account's reminder belongs to the
     /// account under any nick, a guest's to nobody who is logged in.
     fn is_of(&self, nick: &str, account: &str) -> bool {
@@ -168,6 +174,13 @@ thread_local! {
 fn all<T>(work: impl FnOnce(&mut Vec<Reminder>) -> T) -> T {
     let load = |id| Reminder::decode(id, &stored(&format!("r:{id}"))?);
     with_loaded(&ALL, || (1..=MAX_ALL).filter_map(load).collect(), work)
+}
+
+fn delete_fleeting(all: &mut Vec<Reminder>, of: impl Fn(&Reminder) -> bool) {
+    let gone = all.iter().filter(|r| r.is_fleeting() && of(r));
+    for id in gone.map(|r| r.id).collect::<Vec<_>>() {
+        delete(all, id);
+    }
 }
 
 fn delete(all: &mut Vec<Reminder>, id: usize) {
@@ -316,7 +329,14 @@ fx::hook!(ferrix_on_bot_command, |ev| {
     });
 });
 
-plugin_common::bot_plugin!(COMMANDS);
+// All guests of the time before are gone. If the server was killed, it did not
+// say so (`ferrix_on_quit`).
+fx::hook!(ferrix_on_load, |_ev| {
+    bot::describe(COMMANDS);
+    all(|all| delete_fleeting(all, |_| true));
+});
+
+fx::hook!(ferrix_on_bot_status, |ev| bot::status(ev));
 
 // ---------------------------------------------------------------- reminding
 
@@ -348,10 +368,13 @@ fn fate(r: &Reminder, now: i64, channel_exists: bool, online: Option<&str>) -> F
 }
 
 fx::hook!(ferrix_on_timer, |_ev| {
-    let mut budget = send_answers();
+    let mut budget = ACTIONS_PER_CALL;
     let now = fx::now_ms();
     all(|all| {
         let due: Vec<Reminder> = all.iter().filter(|r| r.at <= now).cloned().collect();
+        // Half of it for reminders: many questions must not hold them up.
+        let share = ACTIONS_PER_CALL / if due.is_empty() { 1 } else { 2 };
+        budget -= send_some(share);
         for r in due {
             if budget == 0 {
                 return;
@@ -372,6 +395,7 @@ fx::hook!(ferrix_on_timer, |_ev| {
             }
         }
     });
+    send_some(budget);
 });
 
 /// Change the nick of the reminders that `which` picks.
@@ -408,14 +432,7 @@ fx::hook!(ferrix_on_nick, |ev| {
 
 fx::hook!(ferrix_on_quit, |ev| {
     let nick = fold(ev.str("nick"));
-    all(|all| {
-        let gone =
-            |r: &&Reminder| r.account.is_empty() && r.channel.is_empty() && fold(&r.nick) == nick;
-        let gone: Vec<usize> = all.iter().filter(gone).map(|r| r.id).collect();
-        for id in gone {
-            delete(all, id);
-        }
-    });
+    all(|all| delete_fleeting(all, |r| fold(&r.nick) == nick));
 });
 
 #[cfg(test)]
@@ -436,6 +453,18 @@ mod tests {
     fn they_are_stored() {
         let r = reminder("ada", "#x");
         assert_eq!(Reminder::decode(3, &r.encode()), Some(r));
+    }
+
+    #[test]
+    fn those_of_guests_go_with_them() {
+        let mut all = vec![reminder("", ""), reminder("ada", ""), reminder("", "#x")];
+        for (i, r) in all.iter_mut().enumerate() {
+            r.id = i;
+        }
+        delete_fleeting(&mut all, |r| r.nick == "Eve");
+        assert_eq!(all.len(), 3);
+        delete_fleeting(&mut all, |_| true);
+        assert_eq!(all.iter().map(|r| r.id).collect::<Vec<_>>(), [1, 2]);
     }
 
     #[test]

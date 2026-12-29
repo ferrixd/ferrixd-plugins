@@ -38,6 +38,7 @@ texts! {
     REPORT "report" "{channel} is closed to guests for {time}." "{channel} ist für {time} für Gäste geschlossen."
     NOT_LOCKED "not_locked" "{channel} is not closed." "{channel} ist nicht geschlossen."
     DONE "done" "Done." "Erledigt."
+    FAILED "failed" "That is not possible at the moment." "Das geht gerade nicht."
 }
 
 const COMMANDS: &[Command] = &[
@@ -71,7 +72,7 @@ const COMMANDS: &[Command] = &[
     },
 ];
 
-/// The channels that are closed, as stored: `#a|<until>|M,#b|<until>|`.
+/// The channels that are closed, as stored: `#a|<until>|M|1,#b|<until>||0`.
 const LOCKS: &str = "locks";
 const MAX_LOCKS: usize = 50;
 /// The longest that somebody can close a channel for: a day.
@@ -81,20 +82,24 @@ const MAX_MINUTES: i64 = 1_440;
 struct Lock {
     channel: String,
     until: i64,
-    /// The mode to take away again; empty if the channel had it before.
+    /// The mode that goes with it; empty if there is none.
     mode: String,
+    /// Whether to take it away again: not if the channel had it before.
+    ours: bool,
 }
 
 fn decode(raw: &str) -> Vec<Lock> {
     raw.split(',')
         .filter_map(|entry| {
             // From the right: a channel name may hold a `|`, but no comma.
-            let mut parts = entry.rsplitn(3, '|');
-            let (mode, until, channel) = (parts.next()?, parts.next()?, parts.next()?);
+            let mut parts = entry.rsplitn(4, '|');
+            let (ours, mode) = (parts.next()? == "1", parts.next()?);
+            let (until, channel) = (parts.next()?, parts.next()?);
             Some(Lock {
                 channel: channel.to_owned(),
                 until: until.parse().ok()?,
                 mode: mode.to_owned(),
+                ours,
             })
         })
         .collect()
@@ -103,7 +108,7 @@ fn decode(raw: &str) -> Vec<Lock> {
 fn encode(locks: &[Lock]) -> String {
     let entries = locks
         .iter()
-        .map(|l| format!("{}|{}|{}", l.channel, l.until, l.mode));
+        .map(|l| format!("{}|{}|{}|{}", l.channel, l.until, l.mode, u8::from(l.ours)));
     entries.collect::<Vec<_>>().join(",")
 }
 
@@ -169,8 +174,8 @@ fn has_mode(channel: &str, mode: &str) -> bool {
     })
 }
 
-/// Close a channel, or go on doing so.
-fn lock(channel: &str, now: i64, minutes: i64) {
+/// Close a channel, or go on doing so. `false` if too many are closed.
+fn lock(channel: &str, now: i64, minutes: i64) -> bool {
     let until = now + minutes * 60_000;
     let key = fold(channel);
     let known = locks(|locks| match locks.iter_mut().find(|l| l.channel == key) {
@@ -182,16 +187,18 @@ fn lock(channel: &str, now: i64, minutes: i64) {
     });
     // One that is not remembered would never be opened again.
     if known || locks(|locks| locks.len() >= MAX_LOCKS) {
-        return;
+        return known;
     }
     let mut mode = lock_mode();
-    if mode.is_empty() || has_mode(channel, &mode) || !fx::set_mode(channel, &format!("+{mode}")) {
+    let ours = !mode.is_empty() && !has_mode(channel, &mode);
+    if ours && !fx::set_mode(channel, &format!("+{mode}")) {
         mode.clear();
     }
     locks(|locks| {
         locks.push(Lock {
             channel: key,
             until,
+            ours: ours && !mode.is_empty(),
             mode,
         });
     });
@@ -204,21 +211,22 @@ fn lock(channel: &str, now: i64, minutes: i64) {
     }
     let line = format!("raidguard: {channel} is closed to guests for {minutes} min");
     fx::log_at(fx::Level::Warn, &line);
+    true
 }
 
-/// Open a channel again; `false` if it was not closed. `keep` leaves the mode
-/// as it is.
+/// Open a channel again; `false` if the mode cannot be taken away now: then it
+/// stays closed, and the timer tries again. `keep` leaves the mode as it is.
 fn unlock(channel: &str, keep: bool) -> bool {
     let key = fold(channel);
-    let lock = locks(|locks| {
-        let at = locks.iter().position(|l| l.channel == key)?;
-        Some(locks.remove(at))
-    });
-    let Some(lock) = lock else { return false };
-    JOINS.with_borrow_mut(|joins| joins.remove(&key));
-    if !keep && !lock.mode.is_empty() {
-        fx::set_mode(channel, &format!("-{}", lock.mode));
+    let Some(lock) = locks(|locks| locks.iter().find(|l| l.channel == key).cloned()) else {
+        return true;
+    };
+    let clean = keep || !lock.ours || !has_mode(channel, &lock.mode);
+    if !clean && !fx::set_mode(channel, &format!("-{}", lock.mode)) {
+        return false;
     }
+    locks(|locks| locks.retain(|l| l.channel != key));
+    JOINS.with_borrow_mut(|joins| joins.remove(&key));
     fx::send_notice(channel, &UNLOCKED.get());
     fx::log(&format!("raidguard: {channel} is open again"));
     true
@@ -245,6 +253,13 @@ fn lock_minutes() -> i64 {
     config_num("lock_minutes", 5).clamp(1, MAX_MINUTES)
 }
 
+/// Whether the server has just started, and everybody comes back.
+fn starting() -> bool {
+    let uptime = fx::server_info().and_then(|i| i.get("uptime_secs").as_i64());
+    let startup = config_num("startup_secs", 120).clamp(0, 3_600);
+    uptime.is_some_and(|secs| secs < startup)
+}
+
 fx::hook!(ferrix_on_join, |ev| {
     let (nick, channel) = (ev.str("nick"), ev.str("channel"));
     // `/lockdown` works in every channel, also in one that is not watched.
@@ -257,12 +272,9 @@ fx::hook!(ferrix_on_join, |ev| {
         _ => return Verdict::Allow,
     }
     let now = fx::now_ms();
-    if watched && rush(channel, now) {
-        let uptime = fx::server_info().and_then(|i| i.get("uptime_secs").as_i64());
-        let startup = config_num("startup_secs", 120).clamp(0, 3_600);
-        if is_locked(channel) || uptime.is_none_or(|secs| secs >= startup) {
-            lock(channel, now, lock_minutes());
-        }
+    // What happens while the server starts does not count later, either.
+    if watched && (is_locked(channel) || !starting()) && rush(channel, now) {
+        lock(channel, now, lock_minutes());
     }
     if !is_locked(channel) {
         return Verdict::Allow;
@@ -283,28 +295,27 @@ fx::hook!(ferrix_on_timer, |_ev| {
     let now = fx::now_ms();
     let due: Vec<String> = locks(|locks| {
         let due = locks.iter().filter(|l| l.until <= now);
-        // Each takes two actions: the mode and the notice.
-        due.take(ACTIONS_PER_CALL / 2)
-            .map(|l| l.channel.clone())
-            .collect()
+        due.map(|l| l.channel.clone()).collect()
     });
-    for channel in due {
-        unlock(&channel, false);
-    }
+    // Each takes two actions, the mode and the notice. One that stays closed
+    // takes none, and does not keep the others waiting.
+    let opened = due.iter().filter(|channel| unlock(channel, false));
+    opened.take(ACTIONS_PER_CALL / 2).for_each(drop);
 });
 
 fx::hook!(ferrix_on_bot_command, |ev| {
     let call = Call::read(ev);
     let channel = call.channel.unwrap_or("");
     let minutes = call.number("minutes").unwrap_or_else(lock_minutes);
-    call.answer(&if call.command == "lockdown" {
-        lock(channel, fx::now_ms(), minutes.clamp(1, MAX_MINUTES));
-        DONE.get()
-    } else if unlock(channel, false) {
-        DONE.get()
-    } else {
-        NOT_LOCKED.fill(&[("channel", channel)])
-    });
+    let done = match call.command {
+        "lockdown" => lock(channel, fx::now_ms(), minutes.clamp(1, MAX_MINUTES)),
+        _ if !is_locked(channel) => {
+            call.answer(&NOT_LOCKED.fill(&[("channel", channel)]));
+            return;
+        }
+        _ => unlock(channel, false),
+    };
+    call.answer(&if done { DONE } else { FAILED }.get());
 });
 
 plugin_common::bot_plugin!(COMMANDS);
@@ -336,15 +347,36 @@ mod tests {
                 channel: "#a|b".into(),
                 until: 5,
                 mode: "M".into(),
+                ours: true,
             },
             Lock {
                 channel: "#c".into(),
                 until: 7,
+                mode: "m".into(),
+                ours: false,
+            },
+            Lock {
+                channel: "#d".into(),
+                until: 9,
                 mode: String::new(),
+                ours: false,
             },
         ];
         assert_eq!(decode(&encode(&locks)), locks);
         assert_eq!(decode(""), []);
+    }
+
+    #[test]
+    fn only_so_many_channels_are_closed() {
+        for i in 0..MAX_LOCKS {
+            assert!(lock(&format!("#{i}"), 0, 1));
+        }
+        assert!(!lock("#more", 0, 1));
+        assert!(!is_locked("#more"));
+        // One that is closed can stay so for longer.
+        assert!(lock("#1", 0, 5));
+        assert!(unlock("#1", false));
+        assert!(lock("#more", 0, 1));
     }
 
     #[test]

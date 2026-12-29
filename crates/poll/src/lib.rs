@@ -365,24 +365,28 @@ fn vote(channel: &str, who: &str, number: Option<i64>) -> String {
     text.unwrap_or_else(|| no_poll(channel))
 }
 
-/// End a poll and say so. `false` if there is none.
+/// End a poll and say so. `false` if there is none, or if too many answers are
+/// waiting: then it stays, so that its result is not lost.
 fn finish(channel: &str) -> bool {
     let channel = fold(channel);
-    let ended = polls(|polls| {
-        let at = polls.iter().position(|p| fold(&p.channel) == channel)?;
-        let poll = polls.remove(at);
+    polls(|polls| {
+        let Some(at) = polls.iter().position(|p| fold(&p.channel) == channel) else {
+            return false;
+        };
+        let p = &polls[at];
+        let text = RESULT.fill(&[
+            ("question", &p.question),
+            ("results", &p.results()),
+            ("votes", &p.votes.len().to_string()),
+        ]);
+        if !answer(&p.channel, &text) {
+            return false;
+        }
+        let ended = polls.remove(at);
         save_index(polls);
-        fx::kv_delete(&key(&poll.channel));
-        Some(poll)
-    });
-    let Some(p) = ended else { return false };
-    let text = RESULT.fill(&[
-        ("question", &p.question),
-        ("results", &p.results()),
-        ("votes", &p.votes.len().to_string()),
-    ]);
-    answer(&p.channel, &text);
-    true
+        fx::kv_delete(&key(&ended.channel));
+        true
+    })
 }
 
 /// Whether somebody may end the poll of a channel. `None` if there is none.
@@ -437,12 +441,11 @@ fx::hook!(ferrix_on_bot_command, |ev| {
     let channel = call.channel.unwrap_or("");
     let (who, _) = call.identity();
     let reply = match call.command {
+        _ if !in_channels(channel) => no_poll(channel),
         "vote" => vote(channel, &who, call.number("number")),
         "poll-end" => match may_end(channel, call.source, &who) {
-            Some(true) => {
-                finish(channel);
-                DONE.get()
-            }
+            Some(true) if finish(channel) => DONE.get(),
+            Some(true) => FULL.get(),
             Some(false) => DENIED.get(),
             None => no_poll(channel),
         },
@@ -455,17 +458,13 @@ fx::hook!(ferrix_on_bot_command, |ev| {
             };
             let by = (call.source, who);
             let (question, answers) = (call.text("question"), call.text("answers"));
-            if !in_channels(channel) {
-                no_poll(channel)
-            } else {
-                match start(channel, by, secs, question, answers) {
-                    // Everybody is to see it, also if the call was private.
-                    Ok(text) if !call.public => {
-                        bot::say(channel, &text);
-                        DONE.get()
-                    }
-                    Ok(text) | Err(text) => text,
+            match start(channel, by, secs, question, answers) {
+                // Everybody is to see it, also if the call was private.
+                Ok(text) if !call.public => {
+                    bot::say(channel, &text);
+                    DONE.get()
                 }
+                Ok(text) | Err(text) => text,
             }
         }
     };
@@ -499,9 +498,8 @@ fx::hook!(ferrix_on_timer, |_ev| {
         let due = polls.iter().filter(|p| p.until <= now);
         due.map(|p| p.channel.clone()).collect()
     });
-    for channel in due {
-        finish(&channel);
-    }
+    // Those there is no room for end at one of the next ticks.
+    let _ = due.iter().all(|channel| finish(channel));
     send_answers();
 });
 
@@ -598,6 +596,18 @@ mod tests {
         assert!(finish("#p"));
         assert!(!finish("#p"));
         assert_eq!(vote("#p", "n.bob", Some(1)), "There is no poll in #p.");
+    }
+
+    #[test]
+    fn a_result_waits_until_there_is_room() {
+        let by = ("Ada", "a.ada".to_owned());
+        start("#full", by, None, "Pizza?", "Yes|No").unwrap();
+        while answer("#other", "hi") {}
+        assert!(!finish("#full"));
+        assert!(poll("#full", |_| ()).is_some());
+        send_answers();
+        assert!(finish("#full"));
+        assert!(poll("#full", |_| ()).is_none());
     }
 
     #[test]

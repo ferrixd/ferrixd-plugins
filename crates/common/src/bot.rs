@@ -8,7 +8,7 @@ use std::cell::RefCell;
 
 use ferrixd_plugin::{self as fx, BotReply, Json, json};
 
-use crate::{Text, fold};
+use crate::{Text, is_member};
 
 // ----------------------------------------------------- describing commands
 
@@ -209,11 +209,8 @@ pub fn nick() -> Option<String> {
 /// Say something in a channel or to a nick: as the bot if it is there, else
 /// as the server (`send_message`).
 pub fn say(target: &str, text: &str) -> bool {
-    let there = nick().is_some_and(|bot| {
-        !target.starts_with(['#', '&'])
-            || fx::channel_members(target)
-                .is_some_and(|members| members.iter().any(|m| fold(m) == fold(&bot)))
-    });
+    let there =
+        nick().is_some_and(|bot| !target.starts_with(['#', '&']) || is_member(target, &bot));
     (there && fx::bot_send(target, text)) || fx::send_message(target, text)
 }
 

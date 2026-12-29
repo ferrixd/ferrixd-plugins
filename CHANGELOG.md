@@ -74,6 +74,13 @@ to go back to 2.0.0, restore their `.kv` files from before.
   than ferrixd allows by default, and then did nothing.
 - `chanbot` did not find its bot if that had to take another nick, and tried to
   bring it in again and again.
+- `linkguard` reads the names in links as browsers do: `%61ds.example.com` and
+  `ａｄｓ.example.com` are `ads.example.com`. Domains with other letters can be
+  listed as they are or as `xn--…`.
+- `chanbot` gave `+o` to a nick even if its owner had logged out or somebody
+  else had it by then.
+- In channels with more than 512 people, `chanbot` could miss its bot and those
+  who get `+o`, and `karma` ignored votes for some of them.
 - The catalog check took the newest function of a capability for its age. With
   ABI 6 it would have asked every plugin with a bot for ferrixd 1.17.0.
 

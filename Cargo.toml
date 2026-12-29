@@ -10,6 +10,7 @@ publish = false
 
 [workspace.dependencies]
 ferrixd-plugin = "1.3"
+idna = "1"
 plugin-common = { path = "crates/common" }
 
 [workspace.lints.clippy]
