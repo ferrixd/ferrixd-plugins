@@ -38,7 +38,7 @@ Slows down floods and repeated messages, kicks repeat offenders. Limits how many
 
 | | |
 | --- | --- |
-| Version | 2.0.0 |
+| Version | 2.0.1 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -73,7 +73,7 @@ Keeps channels open with a bot, gives accounts operator status, protects topic a
 
 | | |
 | --- | --- |
-| Version | 2.0.0 |
+| Version | 2.0.1 |
 | Plugin ABI | 4 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -146,7 +146,7 @@ Welcomes newcomers once per account or nick. Stores only checksums of who was gr
 
 | | |
 | --- | --- |
-| Version | 2.0.0 |
+| Version | 2.0.1 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -178,7 +178,7 @@ Counts nick++ and nick--, answers !karma. Only for people who are in the channel
 
 | | |
 | --- | --- |
-| Version | 2.0.0 |
+| Version | 2.0.1 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -211,7 +211,7 @@ Lets only people with an account post links. Links to allowed domains are open t
 
 | | |
 | --- | --- |
-| Version | 2.0.0 |
+| Version | 2.0.1 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -279,7 +279,7 @@ Answers !seen with when and where somebody was last active. Never repeats what w
 
 | | |
 | --- | --- |
-| Version | 2.0.0 |
+| Version | 2.0.1 |
 | Plugin ABI | 3 |
 | ferrixd | 1.4.0 or later |
 | Tested with | the latest ferrixd release, by CI |

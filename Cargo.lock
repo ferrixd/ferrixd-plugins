@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "antiflood"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ferrixd-plugin",
  "plugin-common",
@@ -12,7 +12,7 @@ dependencies = [
 
 [[package]]
 name = "chanbot"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ferrixd-plugin",
  "plugin-common",
@@ -26,7 +26,7 @@ checksum = "10229de0cc692bf6dee082b8592f26c0266856ede04c87567888bc45b60640b9"
 
 [[package]]
 name = "greeter"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ferrixd-plugin",
  "plugin-common",
@@ -34,7 +34,7 @@ dependencies = [
 
 [[package]]
 name = "karma"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ferrixd-plugin",
  "plugin-common",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "linkguard"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ferrixd-plugin",
  "plugin-common",
@@ -50,14 +50,14 @@ dependencies = [
 
 [[package]]
 name = "plugin-common"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ferrixd-plugin",
 ]
 
 [[package]]
 name = "seen"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ferrixd-plugin",
  "plugin-common",

@@ -1,7 +1,7 @@
 name = "chanbot"
 summary = "Keeps channels open with a bot, gives accounts operator status, protects topic and modes"
 kind = "official"
-version = "2.0.0"
+version = "2.0.1"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/chanbot"

@@ -35,7 +35,9 @@ class Entries(unittest.TestCase):
     def test_versions_have_to_fit(self):
         self.assertIn("not one of", self.problems("greeter", abi=9))
         self.assertIn("does not provide ABI 4", self.problems("chanbot", ferrixd="1.3.0"))
-        self.assertIn("needs ABI 4", self.problems("seen", capabilities=["bot"]))
+        self.assertIn("needs ABI 4", self.problems("greeter", capabilities=["bot"]))
+        # ABI 6 has more functions for bots; the capability is as old as before.
+        self.assertEqual(self.problems("chanbot"), "")
 
     def test_grants_have_to_match_the_configuration(self):
         self.assertIn("`config` grants", self.problems("seen", capabilities=["send_message", "kline"]))

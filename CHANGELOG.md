@@ -5,6 +5,21 @@ All plugins of this repository share one version. The format follows
 
 ## [Unreleased]
 
+## [2.0.1] — 2026-12-29
+
+For ferrixd 1.17.0 and its plugin ABI 6. The plugins behave as in 2.0.0, need
+no new setting and still run on ferrixd 1.4.0 or newer.
+
+### Changed
+
+- The catalog accepts plugins for plugin ABI 6 (ferrixd 1.17.0). The plugins
+  here do not need it.
+
+### Fixed
+
+- The catalog check took the newest function of a capability for its age. With
+  ABI 6 it would have asked every plugin with a bot for ferrixd 1.17.0.
+
 ## [2.0.0] — 2026-12-24
 
 The first release with files to download. The plugins need ferrixd 1.4.0 or
@@ -54,5 +69,6 @@ where it did before. It needs Python 3.11. Stored data stays valid.
 - CI checks formatting and lints, all actions are pinned to commits, and
   Dependabot proposes updates (#6).
 
-[Unreleased]: https://github.com/ferrixd/ferrixd-plugins/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd-plugins/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/ferrixd/ferrixd-plugins/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/ferrixd/ferrixd-plugins/releases/tag/v2.0.0
