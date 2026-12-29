@@ -1,17 +1,17 @@
 name = "chanbot"
 summary = "Keeps channels open with a bot, gives accounts operator status, protects topic and modes"
 kind = "official"
-version = "2.0.1"
+version = "3.0.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/chanbot"
 module = "60-chanbot"
 language = "English, German"
-abi = 4
-ferrixd = "1.4.0"
+abi = 6
+ferrixd = "1.17.0"
 capabilities = ["bot", "mode"]
 description = """
-The bot also needs `[plugins.bots.\"60-chanbot\"]` with a nick, and `[plugins] tick_secs` above 0."""
+The bot also needs `[plugins.bots.\"60-chanbot\"]` with a nick, and `[plugins] tick_secs` above 0. Its commands `/op`, `/deop` and `/chanbot` need a client that knows bot commands."""
 config = '''
 [plugins]
 tick_secs = 1
@@ -31,10 +31,11 @@ op_accounts = "alice"'''
 [settings]
 nick = "the bot's nick"
 channels = "channels to hold open"
-op_accounts = "accounts that get +o"
+op_accounts = "accounts that get +o, and can use `/op` and `/deop`"
+auto_op = "`no` gives +o only with `/op` (yes)"
 invex = "invite exceptions to restore, `#ops ~a:account mask; #x mask`"
 check_secs = "seconds between checks (60)"
 protect = "protected channels; empty is all of `channels`"
 trusted_accounts = "accounts that may change topic and modes"
 language = "`en` or `de` (en)"
-"text_*" = "own words for one text: `topic`, `modes`, `ops`, `wait`"
+"text_*" = "own words for one text: `topic`, `modes`, `ops`, `wait`, `denied`, `absent`, `done`, `failed`, `status`, `bot_there`, `bot_missing`, `protected`, `open`"

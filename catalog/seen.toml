@@ -1,28 +1,33 @@
 name = "seen"
 summary = "Answers !seen with when and where somebody was last active"
 kind = "official"
-version = "2.0.1"
+version = "3.0.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/seen"
 module = "50-seen"
 language = "English, German"
-abi = 3
-ferrixd = "1.4.0"
-capabilities = ["send_message"]
+abi = 6
+ferrixd = "1.17.0"
+capabilities = ["send_message", "bot"]
 description = """
-Never repeats what was said, and keeps quiet about secret and private channels. Needs `[plugins] tick_secs = 1` to answer."""
+Never repeats what was said, and keeps quiet about secret and private channels. Who says `!seen off` is forgotten and not recorded again. Needs `[plugins] tick_secs = 1` to answer. The bot is optional: without `[plugins.bots]`, the server itself answers the `!` commands."""
 config = '''
 [plugins]
 tick_secs = 1
 
 [plugins.grants]
-"50-seen" = ["send_message"]
+"50-seen" = ["send_message", "bot"]
+
+[plugins.bots."50-seen"]
+nick = "seen"
+channels = ["#lobby"]
 
 [plugins.config."50-seen"]
 hide_channels = "#ops, #staff"'''
 
 [settings]
+forget_days = "days until a sighting is deleted; 0 keeps it until there is no room (0)"
 hide_channels = "channels it says nothing about, besides secret and private ones (none)"
 language = "`en` or `de` (en)"
-"text_*" = "own words for one text: `self`, `online`, `away`, `never`, `last`, `wrote`, `wrote_private`, `joined`, `joined_private`, `left`, `left_private`, `quit`, `renamed`, `came_as`, `there`, `ago_now`, `ago_minutes`, `ago_hours`, `ago_day`, `ago_days`"
+"text_*" = "own words for one text: `self`, `online`, `away`, `hidden`, `now_hidden`, `now_shown`, `not_yours`, `full`, `never`, `last`, `wrote`, `wrote_private`, `joined`, `joined_private`, `left`, `left_private`, `quit`, `renamed`, `came_as`, `there`, `ago_now`, `ago_minutes`, `ago_hours`, `ago_day`, `ago_days`"

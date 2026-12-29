@@ -1,0 +1,35 @@
+name = "faq"
+summary = "Answers !rules and the like with texts that editors write in the chat"
+kind = "official"
+version = "3.0.0"
+license = "MIT"
+maintainer = "FlauschCode"
+source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/faq"
+module = "45-faq"
+language = "English, German"
+abi = 6
+ferrixd = "1.17.0"
+capabilities = ["send_message", "bot"]
+description = """
+Up to 100 texts, the same in all channels. Needs `[plugins] tick_secs = 1` to answer. The bot is optional: without `[plugins.bots]`, the server itself answers the `!` commands."""
+config = '''
+[plugins]
+tick_secs = 1
+
+[plugins.grants]
+"45-faq" = ["send_message", "bot"]
+
+[plugins.bots."45-faq"]
+nick = "faq"
+channels = ["#lobby"]
+
+[plugins.config."45-faq"]
+editors = "alice"'''
+
+[settings]
+channels = "channels it works in; empty is all"
+editors = "accounts that may change the texts, besides IRC operators (none)"
+shortcuts = "`no` answers only `!faq rules`, not `!rules` (yes)"
+cooldown_secs = "seconds until the same text comes again in a channel (10)"
+language = "`en` or `de` (en)"
+"text_*" = "own words for one text: `list`, `empty`, `unknown`, `saved`, `deleted`, `denied`, `invalid`, `full`"

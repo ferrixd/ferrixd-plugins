@@ -1,9 +1,16 @@
 //! What the plugins of this repository share on top of the
 //! [SDK](https://docs.rs/ferrixd-plugin): settings, texts in two languages,
-//! answers that come after the question, and small helpers.
+//! commands of bots, answers that come after the question, and small helpers.
+
+pub mod bot;
+pub mod time;
+
+/// The SDK, for the macros of this crate.
+pub use ferrixd_plugin as fx_sdk;
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::thread::LocalKey;
 
 use ferrixd_plugin::{self as fx, Json};
 
@@ -27,6 +34,33 @@ pub fn config_list(key: &str) -> Vec<String> {
         .collect()
 }
 
+// ------------------------------------------------------------------ store
+
+/// A stored text. Each call of a hook may take only so many instructions
+/// (`[plugins] fuel`); this takes a fraction of what `kv_get_string` does,
+/// which counts for plugins that read all they have at once.
+#[must_use]
+pub fn stored(key: &str) -> Option<String> {
+    String::from_utf8(fx::kv_get(key)?).ok()
+}
+
+/// What a plugin keeps in memory of the store.
+pub type Loaded<T> = LocalKey<RefCell<Option<T>>>;
+
+/// Work with it; the first time, `load` it. It is taken out meanwhile: if the
+/// server stops the call (too many instructions), it is not left locked, but
+/// loaded anew by the next one. So `work` must not come back here.
+pub fn with_loaded<T, R>(
+    kept: &'static Loaded<T>,
+    load: impl FnOnce() -> T,
+    work: impl FnOnce(&mut T) -> R,
+) -> R {
+    let mut value = kept.take().unwrap_or_else(load);
+    let result = work(&mut value);
+    kept.set(Some(value));
+    result
+}
+
 // ------------------------------------------------------------------ texts
 
 /// Something a plugin says. The operator chooses the language with
@@ -36,6 +70,14 @@ pub struct Text {
     pub key: &'static str,
     pub en: &'static str,
     pub de: &'static str,
+}
+
+/// Many texts at once: `NAME "key" "English" "German"`, one per line.
+#[macro_export]
+macro_rules! texts {
+    ($($name:ident $key:literal $en:literal $de:literal)*) => {
+        $(const $name: $crate::Text = $crate::Text { key: $key, en: $en, de: $de };)*
+    };
 }
 
 impl Text {
@@ -98,6 +140,47 @@ pub fn is_privileged(info: &Json) -> bool {
         .any(|key| info.get(key).as_bool() == Some(true))
 }
 
+/// Whether somebody is a bot, of this server at least. What bots say is no
+/// command and does not count, or two of them could go on for ever.
+#[must_use]
+pub fn is_bot(nick: &str) -> bool {
+    fx::user_info(nick).is_some_and(|i| i.get("bot").as_bool() == Some(true))
+}
+
+/// Who somebody is, as a key to store things under, and as a name: the account,
+/// or the nick of people without one and of those on other servers.
+#[must_use]
+pub fn identity(nick: &str) -> (String, String) {
+    identity_of(nick, fx::user_info(nick).as_ref().and_then(account_of))
+}
+
+/// The same if the account is known already.
+#[must_use]
+pub fn identity_of(nick: &str, account: Option<String>) -> (String, String) {
+    match account {
+        Some(account) => (format!("a.{}", fold(&account)), account),
+        None => (format!("n.{}", fold(nick)), nick.to_owned()),
+    }
+}
+
+/// Whether somebody is an IRC operator or has one of the accounts in the
+/// setting `key`.
+#[must_use]
+pub fn is_staff(nick: &str, key: &str) -> bool {
+    let Some(info) = fx::user_info(nick) else {
+        return false;
+    };
+    let listed = |account: String| config_list(key).contains(&fold(&account));
+    info.get("oper").as_bool() == Some(true) || account_of(&info).is_some_and(listed)
+}
+
+/// Whether the plugin is to work in a channel: `channels`, or all if empty.
+#[must_use]
+pub fn in_channels(channel: &str) -> bool {
+    let channels = config_list("channels");
+    channels.is_empty() || channels.contains(&fold(channel))
+}
+
 /// The account of somebody who is logged in.
 #[must_use]
 pub fn account_of(info: &Json) -> Option<String> {
@@ -143,6 +226,35 @@ pub fn fnv64(text: &str) -> u64 {
     })
 }
 
+/// Append a checksum with all its 16 digits. (`{:016x}` takes ten times as
+/// many instructions, and there can be hundreds.)
+pub fn push_hex(out: &mut String, hash: u64) {
+    for shift in (0..16).rev() {
+        let digit = (hash >> (4 * shift)) as u8 & 0xf;
+        out.push(char::from(if digit < 10 {
+            b'0' + digit
+        } else {
+            b'a' - 10 + digit
+        }));
+    }
+}
+
+/// Read a checksum with up to 16 digits.
+#[must_use]
+pub fn parse_hex(digits: &[u8]) -> Option<u64> {
+    if digits.is_empty() || digits.len() > 16 {
+        return None;
+    }
+    digits.iter().try_fold(0, |hash, digit| {
+        let value = match digit {
+            b'0'..=b'9' => digit - b'0',
+            b'a'..=b'f' => digit - b'a' + 10,
+            _ => return None,
+        };
+        Some(hash << 4 | u64::from(value))
+    })
+}
+
 // ------------------------------------------------------------ late answers
 
 thread_local! {
@@ -163,13 +275,38 @@ pub fn answer(target: &str, text: &str) {
     });
 }
 
-/// Send the waiting answers: four per call, as the server allows no more.
-pub fn send_answers() {
+/// The server takes no more actions per call.
+pub const ACTIONS_PER_CALL: usize = 4;
+
+/// Send the waiting answers, as many as the server allows in one call.
+/// Returns how many more actions this call may take.
+pub fn send_answers() -> usize {
     LATER.with_borrow_mut(|queue| {
-        for (target, text) in queue.drain(..queue.len().min(4)) {
-            fx::send_message(&target, &text);
+        let n = queue.len().min(ACTIONS_PER_CALL);
+        for (target, text) in queue.drain(..n) {
+            bot::say(&target, &text);
         }
-    });
+        ACTIONS_PER_CALL - n
+    })
+}
+
+/// The first `max` characters, with `…` if there were more.
+#[must_use]
+pub fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_owned();
+    }
+    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
+    cut.trim_end().to_owned() + "…"
+}
+
+/// The rest of a message that begins with the command `name` (`!seen Ada` →
+/// `Ada`), whatever its case. `None` if it is another message.
+#[must_use]
+pub fn command<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let text = text.trim();
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    word.eq_ignore_ascii_case(name).then(|| rest.trim())
 }
 
 #[cfg(test)]
@@ -192,6 +329,34 @@ mod tests {
             fill("Hi {nick} in {channel}, {who}? {", &values),
             "Hi a{channel} in #x, {who}? {"
         );
+    }
+
+    #[test]
+    fn checksums_are_read_back() {
+        for hash in [0, 1, 0xabc_def0, u64::MAX] {
+            let mut text = String::new();
+            push_hex(&mut text, hash);
+            assert_eq!(text, format!("{hash:016x}"));
+            assert_eq!(parse_hex(text.as_bytes()), Some(hash));
+        }
+        // As they were stored before, without zeros in front.
+        assert_eq!(parse_hex(b"1f"), Some(0x1f));
+        for bad in [&b""[..], b"1g", b"00112233445566778"] {
+            assert_eq!(parse_hex(bad), None);
+        }
+    }
+
+    #[test]
+    fn commands_are_whole_words() {
+        assert_eq!(command(" !Seen  Ada ", "!seen"), Some("Ada"));
+        assert_eq!(command("!seen", "!seen"), Some(""));
+        assert_eq!(command("!seenit Ada", "!seen"), None);
+    }
+
+    #[test]
+    fn long_texts_are_cut_between_characters() {
+        assert_eq!(shorten("übermäßig", 9), "übermäßig");
+        assert_eq!(shorten("übermäßig", 5), "über…");
     }
 
     #[test]

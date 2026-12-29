@@ -1,28 +1,35 @@
 name = "karma"
-summary = "Counts nick++ and nick--, answers !karma"
+summary = "Counts nick++ and nick--, remembers what for, answers !karma"
 kind = "official"
-version = "2.0.1"
+version = "3.0.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/karma"
 module = "40-karma"
 language = "English, German"
-abi = 3
-ferrixd = "1.4.0"
-capabilities = ["send_message"]
+abi = 6
+ferrixd = "1.17.0"
+capabilities = ["send_message", "bot"]
 description = """
-Only for people who are in the channel, and not for oneself. Needs `[plugins] tick_secs = 1` to answer."""
+Only for people who are in the channel, and not for oneself. Needs `[plugins] tick_secs = 1` to answer. The bot is optional: without `[plugins.bots]`, the server itself answers the `!` commands."""
 config = '''
 [plugins]
 tick_secs = 1
 
 [plugins.grants]
-"40-karma" = ["send_message"]
+"40-karma" = ["send_message", "bot"]
+
+[plugins.bots."40-karma"]
+nick = "karma"
+channels = ["#lobby"]
 
 [plugins.config."40-karma"]
 cooldown_secs = "60"'''
 
 [settings]
+channels = "channels it works in; empty is all"
+minus = "`no` ignores `nick--` (yes)"
+announce = "`no` counts without saying so (yes)"
 cooldown_secs = "seconds between two votes of one person for the same nick (60)"
 language = "`en` or `de` (en)"
-"text_*" = "own words for one text: `nobody`, `top`, `score`, `none`, `new_score`, `self`"
+"text_*" = "own words for one text: `nobody`, `top`, `bottom`, `score`, `reason`, `none`, `new_score`, `self`"

@@ -1,14 +1,14 @@
 name = "greeter"
-summary = "Welcomes newcomers once per account or nick"
+summary = "Welcomes newcomers once per account or nick, in each channel with its own words"
 kind = "official"
-version = "2.0.1"
+version = "3.0.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/greeter"
 module = "30-greeter"
 language = "English, German"
-abi = 3
-ferrixd = "1.4.0"
+abi = 6
+ferrixd = "1.17.0"
 capabilities = ["send_notice"]
 description = """
 Stores only checksums of who was greeted."""
@@ -22,6 +22,8 @@ message = "Welcome, {nick}!"'''
 
 [settings]
 channels = "channels to greet in; empty is all"
-message = "the notice; `{nick}` and `{channel}` are filled in"
+message = "the notice; `{nick}`, `{channel}` and `{topic}` are filled in, and a vertical bar begins a new line, up to four"
+"message #channel" = "another one for this channel, with its name in lower case"
+per_channel = "`yes` greets once in each channel instead of once in all (no)"
 language = "`en` or `de` (en)"
 "text_*" = "own words for one text: `welcome`; `message` goes before it"

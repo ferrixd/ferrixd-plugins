@@ -1,20 +1,20 @@
 name = "antiflood"
-summary = "Slows down floods and repeated messages, kicks repeat offenders"
+summary = "Slows down floods, repeated messages and mass mentions, kicks or bans repeat offenders"
 kind = "official"
-version = "2.0.1"
+version = "3.0.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/antiflood"
 module = "10-antiflood"
 language = "English, German"
-abi = 3
-ferrixd = "1.4.0"
-capabilities = ["send_notice", "kick"]
+abi = 6
+ferrixd = "1.17.0"
+capabilities = ["send_notice", "kick", "mode"]
 description = """
-Limits how many messages a person may send, and how often the same one. Operators and bots are exempt."""
+Limits how many messages and reactions a person may send, how often the same message, and how many people one message may mention. Operators and bots are exempt. Bans are off by default and end by themselves."""
 config = '''
 [plugins.grants]
-"10-antiflood" = ["send_notice", "kick"]
+"10-antiflood" = ["send_notice", "kick", "mode"]
 
 [plugins.config."10-antiflood"]
 strikes_to_kick = "0"'''
@@ -26,5 +26,10 @@ repeat_limit = "how often the same text may be sent (3)"
 repeat_window_secs = "window for repeated texts (60)"
 strikes_to_kick = "blocked messages until a kick; 0 never kicks (3)"
 strike_window_secs = "how long a strike counts (300)"
+ban_minutes = "ban for so long at a kick, by account or host; 0 never bans (0)"
+max_mentions = "people of the channel that one message may name; 0 is no limit (8)"
+max_reactions = "reactions allowed per window; 0 is no limit (12)"
+exempt_accounts = "accounts that the rules do not concern (none)"
+exempt_channels = "channels without rules (none)"
 language = "`en` or `de` (en)"
-"text_*" = "own words for one text: `rate`, `repeat`, `warning`, `kick`"
+"text_*" = "own words for one text: `rate`, `repeat`, `mentions`, `reactions`, `warning`, `kick`"

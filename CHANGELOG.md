@@ -5,18 +5,75 @@ All plugins of this repository share one version. The format follows
 
 ## [Unreleased]
 
-## [2.0.1] — 2026-12-29
+## [3.0.0] — 2026-12-29
 
-For ferrixd 1.17.0 and its plugin ABI 6. The plugins behave as in 2.0.0, need
-no new setting and still run on ferrixd 1.4.0 or newer.
+Four new plugins, commands that clients complete, and more to set in all the
+others. The plugins are for plugin ABI 6 and **need ferrixd 1.17.0 or newer**.
+
+### Upgrading from 2.0.0
+
+1. Update ferrixd to 1.17.0 first: older servers refuse to load these plugins.
+   On ferrixd 1.4.0 to 1.16, stay with 2.0.0.
+2. Add the new grants, or ferrixd refuses the plugins:
+
+   ```toml
+   [plugins.grants]
+   "10-antiflood" = ["send_notice", "kick", "mode"]
+   "40-karma" = ["send_message", "bot"]
+   "50-seen" = ["send_message", "bot"]
+   ```
+
+3. For the commands, give the plugins a bot (`[plugins.bots]`, see the
+   [catalog](CATALOG.md)). Without one, `!karma` and `!seen` work as before.
+4. `antiflood` now also stops messages that name more than 8 people of the
+   channel, and more than 12 reactions in 8 seconds. `max_mentions = "0"` and
+   `max_reactions = "0"` turn that off.
+5. `linkguard` now checks topics as well.
+
+What the plugins stored is kept. `greeter` and `karma` write it in a new form:
+to go back to 2.0.0, restore their `.kv` files from before.
+
+### Added
+
+- **raidguard**: closes a channel to people without an account while many of them
+  rush in, with `+M` for those who are in already, and opens it again.
+  Operators have `/lockdown` and `/unlock`.
+- **faq**: `!rules` and the like show texts that editors write with `!faq set`.
+- **remind**: `!remind 1h30m <text>` in the channel, `/remind` in private.
+  Reminders survive a restart, and private ones wait for the next login.
+- **poll**: `!poll Question? | Yes | No` with a time limit and one vote per
+  person, also if they change their nick. `/vote` votes unseen by others.
+- Bot commands (ABI 6), with descriptions in English and German: `/karma`,
+  `/karma-list`, `/seen`, `/seen-privacy`, `/op`, `/deop`, `/chanbot` and those
+  of the new plugins. A plugin with a bot speaks as that bot.
+- **antiflood**: `max_mentions`, `max_reactions`, `ban_minutes` for a ban that
+  ends by itself, `exempt_accounts` and `exempt_channels`.
+- **linkguard**: `block_domains` for everybody. Private messages are checked if
+  the server shows them to plugins.
+- **greeter**: `message #channel`, greetings of several lines, `{topic}`, and
+  `per_channel`. Who was greeted as a guest and logs in is not greeted again.
+- **karma**: remembers the reason in `nick++ for …` (public channels only),
+  `!karma bottom`, `channels`, `minus` and `announce`.
+- **seen**: `!seen off` deletes what is stored about somebody and stores nothing
+  more, `!seen on` takes that back. `forget_days` deletes old sightings.
+- **chanbot**: gives `+o` also to who logs in while being in the channel,
+  `auto_op`, and looks after its channels as soon as the bot is back.
 
 ### Changed
 
-- The catalog accepts plugins for plugin ABI 6 (ferrixd 1.17.0). The plugins
-  here do not need it.
+- The manifests of all plugins name ABI 6 instead of 3 or 4.
+- The catalog accepts plugins for plugin ABI 6 (ferrixd 1.17.0). `abi` in an
+  entry is the ABI a plugin was written for, no longer the lowest it could run
+  with.
+- `karma` and `seen` no longer react to what bots say.
+- `greeter` remembers up to 1800 people instead of 900.
 
 ### Fixed
 
+- With a full store, `karma`, `greeter` and `seen` could need more instructions
+  than ferrixd allows by default, and then did nothing.
+- `chanbot` did not find its bot if that had to take another nick, and tried to
+  bring it in again and again.
 - The catalog check took the newest function of a capability for its age. With
   ABI 6 it would have asked every plugin with a bot for ferrixd 1.17.0.
 
@@ -69,6 +126,6 @@ where it did before. It needs Python 3.11. Stored data stays valid.
 - CI checks formatting and lints, all actions are pinned to commits, and
   Dependabot proposes updates (#6).
 
-[Unreleased]: https://github.com/ferrixd/ferrixd-plugins/compare/v2.0.1...HEAD
-[2.0.1]: https://github.com/ferrixd/ferrixd-plugins/compare/v2.0.0...v2.0.1
+[Unreleased]: https://github.com/ferrixd/ferrixd-plugins/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/ferrixd/ferrixd-plugins/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/ferrixd/ferrixd-plugins/releases/tag/v2.0.0
