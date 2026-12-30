@@ -25,6 +25,7 @@ mod matrix;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::mem;
 use std::ops::Range;
 
 use ferrixd_plugin::json::{self, Reader};
@@ -36,7 +37,7 @@ use plugin_common::{
 };
 
 use irc::Line;
-use matrix::{Body, Room, Said};
+use matrix::{Body, Event, Said};
 
 texts! {
     LINKED "linked" "{channel} is connected with the Matrix room {room}." "{channel} ist mit dem Matrix-Raum {room} verbunden."
@@ -70,11 +71,17 @@ const PER_EVENT: usize = 20;
 /// And they have up to so many bytes, or a call takes too many instructions.
 const EVENT_SIZE: usize = 1000;
 /// Longer answers of a homeserver would, too.
-const MAX_ANSWER: usize = 40_000;
+const MAX_ANSWER: usize = 35_000;
 /// After one that is longer than this, the rest is for the next tick.
 const LONG_ANSWER: usize = 5000;
+/// To read an answer and to show all that is in it would be too much for one
+/// call as well: so many bytes of messages at once.
+const SHOWN_PER_CALL: usize = 8000;
 /// How many escapes such as `\n` it may have. Each takes many instructions.
 const MAX_ESCAPES: usize = 2500;
+/// And so many the JSON of the homeserver in it. Those are in the texts, not
+/// also around each of them, and take the most.
+const MAX_TEXT_ESCAPES: usize = 1000;
 /// What the bot takes at once.
 const LINES_PER_SAY: usize = 8;
 const MAX_SAY: usize = 4000;
@@ -109,6 +116,13 @@ struct Link {
     /// Not to be written to before, as the room refused it. 0: it did not.
     muted_until: i64,
     waiting: VecDeque<Line>,
+    /// The event on its way.
+    sending: Option<Sending>,
+    /// How far the room was read, while the others are read without it: what
+    /// came since then has to be asked for.
+    behind: Option<String>,
+    /// To where that was asked for.
+    until: String,
     /// What the log has said about it. Once is enough.
     said: String,
 }
@@ -117,6 +131,11 @@ impl Link {
     /// The ID if messages may go to and fro.
     fn ready(&self) -> Option<&str> {
         self.id.as_deref().filter(|_| self.is_plain)
+    }
+
+    /// The ID if it is read together with the others.
+    fn current(&self) -> Option<&str> {
+        self.ready().filter(|_| self.behind.is_none())
     }
 
     /// The ID if it is to be asked whether the room is encrypted.
@@ -150,8 +169,20 @@ enum Job {
     Join(usize),
     /// Ask whether it is encrypted.
     Look(usize),
+    /// Read what came while the others were read without it.
+    CatchUp(usize),
     Sync,
-    Send,
+    Send(usize),
+}
+
+impl Job {
+    /// The link of which it asks something, if only of one.
+    fn asks_of(self) -> Option<usize> {
+        match self {
+            Self::Join(link) | Self::Look(link) | Self::CatchUp(link) => Some(link),
+            Self::WhoAmI | Self::Sync | Self::Send(_) => None,
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -166,7 +197,6 @@ struct Request {
 /// An event on its way. The number is the same if it is sent again, so that
 /// the room gets it once.
 struct Sending {
-    link: usize,
     number: String,
     body: String,
 }
@@ -223,7 +253,12 @@ impl Answer {
         if let Some(error) = error {
             return (id, Self::none(&error));
         }
-        let body = Body::read(&body).unwrap_or_default();
+        let escapes = || body.bytes().filter(|b| *b == b'\\').count();
+        let body = match Body::read(&body) {
+            Some(body) => body,
+            None if escapes() > MAX_TEXT_ESCAPES => return (id, Self::none(TOO_LARGE)),
+            None => Body::default(),
+        };
         let answer = Self {
             status,
             error: matrix::clean(&shorten(
@@ -246,6 +281,15 @@ impl Answer {
     }
 }
 
+/// Something from Matrix that is still to be shown.
+struct Unread {
+    link: usize,
+    /// Who wrote it.
+    name: String,
+    /// `None`: here, messages are missing.
+    event: Option<Event>,
+}
+
 #[derive(Default)]
 struct Bridge {
     links: Vec<Link>,
@@ -262,7 +306,6 @@ struct Bridge {
     /// Requests without an answer yet, by number, with the time.
     open: Vec<(i32, Job, i64)>,
     last_sync: i64,
-    sending: Option<Sending>,
     sent: u32,
     /// The link whose turn it is to send.
     turn: usize,
@@ -270,6 +313,8 @@ struct Bridge {
     writing: Patience,
     /// Display names, by user ID.
     names: HashMap<String, String>,
+    /// Nothing more is read as long as there is something.
+    unread: VecDeque<Unread>,
     /// Lines for channels.
     lines: VecDeque<(String, String)>,
     /// For the log.
@@ -298,6 +343,9 @@ fn read_links(setting: &str, news: &mut Vec<(fx::Level, String)>) -> Vec<Link> {
             patience: Patience::default(),
             muted_until: 0,
             waiting: VecDeque::new(),
+            sending: None,
+            behind: None,
+            until: String::new(),
             said: String::new(),
         });
     }
@@ -306,6 +354,11 @@ fn read_links(setting: &str, news: &mut Vec<(fx::Level, String)>) -> Vec<Link> {
 
 /// A filter that lets nothing through.
 const NOTHING: &str = r#"{"types":[]}"#;
+/// The events that matter.
+const EVENTS: &str =
+    r#""types":["m.room.message","m.sticker","m.room.encryption","m.room.encrypted"]"#;
+/// So many of them are read at once.
+const PER_ANSWER: usize = 20;
 
 /// For a path or a query.
 fn quoted(text: &str) -> String {
@@ -389,22 +442,64 @@ impl Bridge {
                 });
             }
         }
-        self.next_sync(now)
+        if !self.unread.is_empty() {
+            return None;
+        }
+        self.next_catch_up(now).or_else(|| self.next_sync(now))
+    }
+
+    /// What came in a room while the others were read without it.
+    fn next_catch_up(&mut self, now: i64) -> Option<Request> {
+        // An open one may move the place up to which the room is missing.
+        if self.since.is_empty() || self.is_open(Job::Sync) {
+            return None;
+        }
+        for i in 0..self.links.len() {
+            let job = Job::CatchUp(i);
+            if self.links[i].retry_at > now || self.is_open(job) {
+                continue;
+            }
+            let link = &mut self.links[i];
+            if link.behind.as_ref() == Some(&self.since) {
+                link.behind = None;
+            }
+            if let (Some(id), Some(from)) = (link.ready(), &link.behind) {
+                let filter = format!(r#"{{{EVENTS},"lazy_load_members":true}}"#);
+                let path = format!(
+                    "rooms/{}/messages?dir=b&limit={PER_ANSWER}&from={}&to={}&filter={}",
+                    quoted(id),
+                    quoted(&self.since),
+                    quoted(from),
+                    quoted(&filter)
+                );
+                link.until.clone_from(&self.since);
+                return Some(Request {
+                    job,
+                    method: "GET",
+                    path,
+                    body: String::new(),
+                });
+            }
+        }
+        None
     }
 
     /// The event on its way, or a new one from what waits.
     fn next_event(&mut self, now: i64) -> Option<Request> {
-        if !self.writing.is_over(now) || self.is_open(Job::Send) {
+        let sending = |(_, job, _): &(i32, Job, i64)| matches!(job, Job::Send(_));
+        if !self.writing.is_over(now) || self.open.iter().any(sending) {
             return None;
         }
-        if self.sending.is_none() {
-            let count = self.links.len();
-            let link = (0..count).map(|i| (self.turn + i) % count).find(|i| {
-                let link = &self.links[*i];
-                link.ready().is_some() && link.muted_until <= now && !link.waiting.is_empty()
-            })?;
-            self.turn = link + 1;
-            let waiting = &mut self.links[link].waiting;
+        let count = self.links.len();
+        let at = (0..count).map(|i| (self.turn + i) % count).find(|i| {
+            let link = &self.links[*i];
+            let wanted = link.sending.is_some() || !link.waiting.is_empty();
+            link.ready().is_some() && link.muted_until <= now && wanted
+        })?;
+        self.turn = at + 1;
+        let link = &mut self.links[at];
+        if link.sending.is_none() {
+            let waiting = &mut link.waiting;
             let bot = waiting[0].bot;
             let mut size = 0;
             let fits = |line: &&Line| {
@@ -415,16 +510,15 @@ impl Bridge {
             let lines = waiting.iter().take(PER_EVENT).take_while(fits).count();
             let lines: Vec<Line> = waiting.drain(..lines).collect();
             self.sent += 1;
-            self.sending = Some(Sending {
-                link,
+            link.sending = Some(Sending {
                 number: format!("ferrixd-{now}-{}", self.sent),
                 body: irc::event(&lines),
             });
         }
-        let sending = self.sending.as_ref()?;
-        let id = self.links[sending.link].ready()?;
+        let sending = link.sending.as_ref()?;
+        let id = link.ready()?;
         Some(Request {
-            job: Job::Send,
+            job: Job::Send(at),
             method: "PUT",
             path: format!(
                 "rooms/{}/send/m.room.message/{}",
@@ -440,9 +534,10 @@ impl Bridge {
         // The rooms begin together, but the others do not wait for one that has
         // failed.
         let first = |(_, job, _): &(i32, Job, i64)| match job {
-            Job::Join(link) | Job::Look(link) => self.links[*link].patience.step == 0,
-            Job::Send => false,
-            Job::WhoAmI | Job::Sync => true,
+            Job::Send(_) => false,
+            job => job
+                .asks_of()
+                .is_none_or(|link| self.links[link].patience.step == 0),
         };
         if self.open.iter().any(first) || now - self.last_sync < 1000 {
             return None;
@@ -450,7 +545,7 @@ impl Bridge {
         let ids: Vec<String> = self
             .links
             .iter()
-            .filter_map(|l| Some(json::quote(l.ready()?)))
+            .filter_map(|l| Some(json::quote(l.current()?)))
             .collect();
         if ids.is_empty() {
             return None;
@@ -470,11 +565,15 @@ impl Bridge {
         let (timeline, state) = if self.since.is_empty() {
             (NOTHING.to_owned(), NOTHING)
         } else {
-            let limit = [20, 20, 4, 4, 1, 1][self.tries as usize];
+            let limit = [PER_ANSWER, PER_ANSWER, 4, 4, 1, 1][self.tries as usize];
+            // Not those that we have left, or could not enter.
+            let late =
+                |l: &&mut Link| l.current().is_none() && (l.id.is_some() || l.patience.step > 0);
+            for link in self.links.iter_mut().filter(late) {
+                link.behind.get_or_insert_with(|| self.since.clone());
+            }
             (
-                format!(
-                    r#"{{"types":["m.room.message","m.sticker","m.room.encryption","m.room.encrypted"],"limit":{limit}}}"#
-                ),
+                format!(r#"{{{EVENTS},"limit":{limit}}}"#),
                 // The names of those who wrote something.
                 r#"{"types":["m.room.member"],"lazy_load_members":true,"include_redundant_members":true}"#,
             )
@@ -536,14 +635,15 @@ impl Bridge {
             Job::WhoAmI => self.trouble(job, answer, now, 0),
             Job::Join(link) => self.joined(link, answer, now),
             Job::Look(link) => self.looked(link, answer, now),
-            Job::Send => self.delivered(answer, now),
+            Job::CatchUp(link) => self.caught_up(link, answer, now),
+            Job::Send(link) => self.delivered(link, answer, now),
             Job::Sync => self.synced(answer, now),
         }
     }
 
     /// Something is wrong: wait, longer each time, and say so once.
     fn trouble(&mut self, job: Job, answer: &Answer, now: i64, at_least: i64) {
-        let patience = if job == Job::Send {
+        let patience = if matches!(job, Job::Send(_)) {
             &mut self.writing
         } else {
             &mut self.reading
@@ -553,8 +653,8 @@ impl Bridge {
                 Job::WhoAmI => "the homeserver does not accept us",
                 Job::Join(_) => "cannot enter a room",
                 Job::Look(_) => "cannot ask whether a room is encrypted",
-                Job::Sync => "cannot read from Matrix",
-                Job::Send => "cannot write to Matrix",
+                Job::CatchUp(_) | Job::Sync => "cannot read from Matrix",
+                Job::Send(_) => "cannot write to Matrix",
             };
             self.news
                 .push((fx::Level::Warn, format!("{what}: {}", answer.error)));
@@ -577,16 +677,29 @@ impl Bridge {
 
     fn joined(&mut self, link: usize, answer: &Answer, now: i64) {
         let id = &answer.body.room_id;
-        if answer.is_ok() && !id.is_empty() {
+        if answer.is_ok() && self.link_of(id).is_some_and(|other| other != link) {
+            // By its alias and by its ID. What is found out about the room
+            // would reach only one of them.
+            let room = &self.links[link].room;
+            let why = format!("cannot use {room}: another channel has the same room");
+            self.leave(link, now, why);
+        } else if answer.is_ok() && !id.is_empty() {
             let joined = &mut self.links[link];
             joined.in_doubt = false;
             joined.patience = Patience::default();
             if joined.id.as_ref() != Some(id) {
                 // What is known of the room before says nothing of this one,
                 // nor does an answer that is still to come.
+                if joined.id.is_some() {
+                    joined.behind = None;
+                }
                 joined.id = Some(id.clone());
                 joined.is_plain = false;
-                self.open.retain(|(_, job, _)| *job != Job::Look(link));
+                if !self.since.is_empty() {
+                    // The others may just be read without it.
+                    joined.behind.get_or_insert_with(|| self.since.clone());
+                }
+                self.forget(link);
             }
         } else if answer.is_passing() {
             let what = format!("cannot enter {}", self.links[link].room);
@@ -619,7 +732,36 @@ impl Bridge {
         };
         let channel = &self.links[link].channel;
         self.lines.retain(|(of, _)| of != channel);
+        self.unread.retain(|unread| unread.link != link);
         self.leave(link, now, why);
+    }
+
+    fn caught_up(&mut self, link: usize, answer: &Answer, now: i64) {
+        let body = &answer.body;
+        // Another try would be too much, too.
+        let is_lost = answer.error.contains(TOO_LARGE) || answer.error == NO_ANSWER;
+        if !answer.is_ok() && !is_lost && answer.is_passing() {
+            let what = format!("cannot read from {}", self.links[link].room);
+            self.stumble(link, &what, answer, now);
+            return;
+        }
+        // The others may have been read further since.
+        let caught_up = &mut self.links[link];
+        caught_up.behind = Some(mem::take(&mut caught_up.until));
+        caught_up.patience = Patience::default();
+        if answer.is_ok() {
+            caught_up.said.clear();
+            let limited = body.chunk.len() >= PER_ANSWER;
+            self.read_room(link, &body.state, body.chunk.iter().rev(), limited, now);
+        } else {
+            self.complain(link, format!("lost messages: {}", answer.error));
+            self.put(link, MISSING.get());
+        }
+    }
+
+    /// What was asked about the room of a link does not matter any more.
+    fn forget(&mut self, link: usize) {
+        self.open.retain(|(_, job, _)| job.asks_of() != Some(link));
     }
 
     /// A request for one room failed, but can work later. The others go on.
@@ -649,25 +791,26 @@ impl Bridge {
         left.in_doubt = false;
         left.patience = Patience::default();
         left.retry_at = now + LONG_WAIT;
+        left.sending = None;
+        left.behind = None;
+        self.forget(link);
         self.complain(link, why);
-        if self.sending.as_ref().is_some_and(|s| s.link == link) {
-            self.sending = None;
-        }
     }
 
-    fn delivered(&mut self, answer: &Answer, now: i64) {
+    fn delivered(&mut self, at: usize, answer: &Answer, now: i64) {
+        if !answer.is_ok() && answer.is_passing() {
+            self.trouble(Job::Send(at), answer, now, 0);
+            return;
+        }
+        self.writing = Patience::default();
+        let link = &mut self.links[at];
+        if link.sending.take().is_none() {
+            return; // we have left the room since
+        }
         if answer.is_ok() {
-            self.writing = Patience::default();
-            if let Some(sending) = self.sending.take() {
-                let link = &mut self.links[sending.link];
-                link.muted_until = 0;
-                link.said.clear();
-            }
-        } else if answer.is_passing() {
-            self.trouble(Job::Send, answer, now, 0);
-        } else if let Some(sending) = self.sending.take() {
-            self.writing = Patience::default();
-            let link = &mut self.links[sending.link];
+            link.muted_until = 0;
+            link.said.clear();
+        } else {
             if answer.status == 403 {
                 // Not allowed to write, or no longer there: then the answer to
                 // another JOIN tells. Until then, go on reading.
@@ -676,7 +819,7 @@ impl Bridge {
                 link.retry_at = now;
             }
             let why = format!("{} does not take a message: {}", link.room, answer.error);
-            self.complain(sending.link, why);
+            self.complain(at, why);
         }
     }
 
@@ -717,7 +860,7 @@ impl Bridge {
         }
         for room in answer.body.joined.iter().filter(|_| !first) {
             if let Some(link) = self.link_of(&room.id) {
-                self.read_room(link, room, now);
+                self.read_room(link, &room.state, room.timeline.iter(), room.limited, now);
             }
         }
     }
@@ -733,21 +876,33 @@ impl Bridge {
         }
     }
 
-    /// The news of a room.
-    fn read_room(&mut self, link: usize, room: &Room, now: i64) {
+    /// The news of a room. `limited`: there were more before these.
+    fn read_room<'a>(
+        &mut self,
+        link: usize,
+        state: &[Event],
+        timeline: impl Iterator<Item = &'a Event>,
+        limited: bool,
+        now: i64,
+    ) {
+        let mut timeline = timeline.peekable();
         if self.names.len() > 500 {
             self.names.clear();
         }
-        for event in room.state.iter().filter(|e| e.kind == "m.room.member") {
+        for event in state.iter().filter(|e| e.kind == "m.room.member") {
             let name = matrix::name(&event.content.displayname, &event.state_key);
             self.names.insert(event.state_key.clone(), name);
         }
         // Fine if the first is so old that those before it would not be shown.
-        let oldest = room.timeline.first().map_or(0, |event| event.sent);
-        if room.limited && now - oldest <= MAX_AGE {
-            self.put(link, MISSING.get());
+        let oldest = timeline.peek().map_or(0, |event| event.sent);
+        if limited && now - oldest <= MAX_AGE {
+            self.unread.push_back(Unread {
+                link,
+                name: String::new(),
+                event: None,
+            });
         }
-        for event in &room.timeline {
+        for event in timeline {
             let sender = event.sender.as_str();
             if event.kind.starts_with("m.room.encrypt") {
                 // Anybody can claim that: ask the homeserver. Until it answers,
@@ -761,11 +916,31 @@ impl Bridge {
             {
                 continue;
             }
-            if let Some(said) = Said::read(event) {
-                let name = match self.names.get(sender) {
-                    Some(name) => name.clone(),
-                    None => matrix::name("", sender),
-                };
+            let name = match self.names.get(sender) {
+                Some(name) => name.clone(),
+                None => matrix::name("", sender),
+            };
+            self.unread.push_back(Unread {
+                link,
+                name,
+                event: Some(event.clone()),
+            });
+        }
+    }
+
+    /// Show what was read, as much as one call may.
+    fn show_unread(&mut self) {
+        let mut size = 0;
+        while size < SHOWN_PER_CALL {
+            let Some(Unread { link, name, event }) = self.unread.pop_front() else {
+                break;
+            };
+            let Some(event) = event else {
+                self.put(link, MISSING.get());
+                continue;
+            };
+            size += event.content.size();
+            if let Some(said) = Said::read(&event) {
                 self.show(link, &name, &said);
             }
         }
@@ -837,6 +1012,7 @@ impl Bridge {
     /// Do what is to be done, as much as the server allows in one call.
     fn work(&mut self, now: i64) {
         self.tidy(now);
+        self.show_unread();
         let mut left = ACTIONS_PER_CALL;
         while left > 0 {
             let Some((channel, text, lines)) = self.next_lines() else {

@@ -319,8 +319,9 @@ pub fn shorten(text: &str, max: usize) -> String {
     if text.chars().count() <= max {
         return text.to_owned();
     }
-    let cut: String = text.chars().take(max.saturating_sub(1)).collect();
-    cut.trim_end().to_owned() + "…"
+    let mut starts = text.char_indices().map(|(at, _)| at);
+    let end = starts.nth(max.saturating_sub(1)).unwrap_or(0);
+    text[..end].trim_end().to_owned() + "…"
 }
 
 /// The rest of a message that begins with the command `name` (`!seen Ada` →

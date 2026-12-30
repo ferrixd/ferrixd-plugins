@@ -18,6 +18,7 @@ fn step(bridge: &mut Bridge, now: i64, job: Job, with: &Answer) -> Request {
     assert_eq!(request.job, job);
     bridge.asked(7, job, now);
     bridge.answered(7, with, now);
+    bridge.show_unread();
     request
 }
 
@@ -102,6 +103,15 @@ fn answers_of_ferrixd_are_read() {
         let (id, answer) = Answer::read(&event.to_json());
         assert_eq!((id, answer.error.as_str()), (4, TOO_LARGE));
     }
+    // Too many escapes in the JSON of the homeserver.
+    for (count, error) in [
+        (MAX_TEXT_ESCAPES, "200  "),
+        (MAX_TEXT_ESCAPES + 1, TOO_LARGE),
+    ] {
+        let event = message("@ada:x", 0, &r"\n".repeat(count));
+        let answer = news("!a:x", &event);
+        assert_eq!(answer.error, error);
+    }
 }
 
 #[test]
@@ -129,25 +139,25 @@ fn messages_go_to_the_room_one_after_the_other() {
     let mut bridge = reading();
     hear(&mut bridge, "#A", "ada", false, "one");
     let first = bridge.next(NOW).unwrap();
-    assert_eq!((first.job, first.method), (Job::Send, "PUT"));
+    assert_eq!((first.job, first.method), (Job::Send(0), "PUT"));
     assert!(
         first
             .path
             .starts_with("rooms/%21a%3Ax/send/m.room.message/ferrixd-")
     );
-    bridge.asked(1, Job::Send, NOW);
+    bridge.asked(1, Job::Send(0), NOW);
 
     // While it is on its way, others wait, and go together.
     hear(&mut bridge, "#a", "ada", false, "two");
     hear(&mut bridge, "#a", "bob", false, "three");
     hear(&mut bridge, "#a", "karma", true, "four");
-    assert_ne!(bridge.next(NOW).map(|r| r.job), Some(Job::Send));
+    assert_ne!(bridge.next(NOW).map(|r| r.job), Some(Job::Send(0)));
     bridge.answered(1, &answer(200, "{}"), NOW);
     let body = |request: Request| Json::parse(&request.body).unwrap().str("body").to_owned();
-    let second = step(&mut bridge, NOW, Job::Send, &answer(200, "{}"));
+    let second = step(&mut bridge, NOW, Job::Send(0), &answer(200, "{}"));
     assert_ne!(first.path, second.path);
     assert_eq!(body(second), "<ada> two\n<bob> three");
-    let third = step(&mut bridge, NOW, Job::Send, &answer(200, "{}"));
+    let third = step(&mut bridge, NOW, Job::Send(0), &answer(200, "{}"));
     assert_eq!(body(third), "<karma> four");
     assert!(!bridge.heard("#other", || panic!("not ours")));
 }
@@ -160,14 +170,14 @@ fn what_fails_is_sent_again_with_the_same_number() {
         429,
         r#"{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":9000}"#,
     );
-    let first = step(&mut bridge, NOW, Job::Send, &slower);
-    assert_ne!(bridge.next(NOW + 8999).map(|r| r.job), Some(Job::Send));
-    let second = step(&mut bridge, NOW + 9000, Job::Send, &failure("timed out"));
+    let first = step(&mut bridge, NOW, Job::Send(0), &slower);
+    assert_ne!(bridge.next(NOW + 8999).map(|r| r.job), Some(Job::Send(0)));
+    let second = step(&mut bridge, NOW + 9000, Job::Send(0), &failure("timed out"));
     assert_eq!(first, second);
 
     // What the room will never take is dropped.
-    step(&mut bridge, NOW + 20_000, Job::Send, &answer(413, "{}"));
-    assert_ne!(bridge.next(NOW + 20_000).map(|r| r.job), Some(Job::Send));
+    step(&mut bridge, NOW + 20_000, Job::Send(0), &answer(413, "{}"));
+    assert_ne!(bridge.next(NOW + 20_000).map(|r| r.job), Some(Job::Send(0)));
 
     assert!(!bridge.describe("#a").contains("interrupted"));
 }
@@ -176,7 +186,7 @@ fn what_fails_is_sent_again_with_the_same_number() {
 fn a_room_where_one_may_not_write_is_still_read() {
     let mut bridge = reading();
     hear(&mut bridge, "#a", "ada", false, "hi");
-    step(&mut bridge, NOW, Job::Send, &answer(403, "{}"));
+    step(&mut bridge, NOW, Job::Send(0), &answer(403, "{}"));
     hear(&mut bridge, "#a", "ada", false, "still here");
     assert!(bridge.describe("#a").contains("interrupted"));
 
@@ -190,12 +200,12 @@ fn a_room_where_one_may_not_write_is_still_read() {
     assert_eq!(bridge.next_lines().unwrap().1, "<Ada L.> hi");
 
     let later = NOW + LONG_WAIT;
-    step(&mut bridge, later, Job::Send, &answer(200, "{}"));
+    step(&mut bridge, later, Job::Send(0), &answer(200, "{}"));
     assert!(!bridge.describe("#a").contains("interrupted"));
 
     // Or not: then it is entered again later.
     hear(&mut bridge, "#a", "ada", false, "hi");
-    step(&mut bridge, later, Job::Send, &answer(403, "{}"));
+    step(&mut bridge, later, Job::Send(0), &answer(403, "{}"));
     step(&mut bridge, later, Job::Join(0), &answer(403, "{}"));
     assert_eq!(bridge.next(later).map(|r| r.job), Some(Job::Sync));
     let again = bridge.next(later + LONG_WAIT).map(|r| r.job);
@@ -222,7 +232,7 @@ fn encrypted_rooms_are_refused() {
         step(&mut bridge, now, Job::Sync, &news("!a:x", &event));
         hear(&mut bridge, "#a", "ada", false, "hi");
         step(&mut bridge, now, Job::Look(0), &plain());
-        step(&mut bridge, now, Job::Send, &answer(200, "{}"));
+        step(&mut bridge, now, Job::Send(0), &answer(200, "{}"));
     }
 }
 
@@ -258,7 +268,7 @@ fn lines_wait_until_a_room_is_known_to_be_plain() {
 fn another_room_behind_the_same_name_is_looked_at() {
     let mut bridge = reading();
     hear(&mut bridge, "#a", "ada", false, "hi");
-    step(&mut bridge, NOW, Job::Send, &answer(403, "{}"));
+    step(&mut bridge, NOW, Job::Send(0), &answer(403, "{}"));
     // Asked about the room before, and still without an answer.
     bridge.asked(20, Job::Look(0), NOW);
     let entered = answer(200, r#"{"room_id":"!new:x"}"#);
@@ -296,6 +306,120 @@ fn one_room_with_trouble_does_not_stop_the_others() {
         let told = |text: &&(fx::Level, String)| text.1.contains("502");
         assert_eq!(bridge.news.iter().filter(told).count(), 1);
     }
+}
+
+/// One whose first room could not be looked at while the second was read up
+/// to `s2`.
+fn behind() -> Bridge {
+    let mut bridge = reading();
+    bridge.links[0].is_plain = false;
+    step(&mut bridge, NOW, Job::Look(0), &answer(502, "{}"));
+    let now = NOW + 1000;
+    step(&mut bridge, now, Job::Sync, &news("!b:x", ""));
+    // Again after an answer, but while the others are read.
+    bridge.asked(30, Job::Sync, now);
+    step(&mut bridge, NOW + 2000, Job::Look(0), &plain());
+    assert!(bridge.next(NOW + 2000).is_none());
+    bridge.answered(30, &answer(200, r#"{"next_batch":"s3"}"#), now);
+    bridge
+}
+
+#[test]
+fn what_came_while_a_room_was_left_out_is_read_later() {
+    let mut bridge = behind();
+    let now = NOW + 2000;
+    // The latest comes first.
+    let events = [message("@ada:x", now, "two"), message("@bob:x", now, "one")];
+    let ada = r#"{"type":"m.room.member","state_key":"@ada:x","content":{"displayname":"Ada"}}"#;
+    let chunk = format!(r#"{{"chunk":[{}],"state":[{ada}]}}"#, events.join(","));
+    step(&mut bridge, now, Job::CatchUp(0), &answer(502, "{}"));
+    // That does not stop the others, so there is more to ask for.
+    let other = answer(200, r#"{"next_batch":"s4"}"#);
+    let request = step(&mut bridge, now, Job::Sync, &other);
+    assert!(!request.path.contains("%21a%3Ax"), "{}", request.path);
+    let now = now + 2000;
+    let request = step(&mut bridge, now, Job::CatchUp(0), &answer(200, &chunk));
+    assert!(request.path.starts_with("rooms/%21a%3Ax/messages?dir=b&"));
+    assert!(request.path.contains("&from=s4&to=s1&"), "{}", request.path);
+    assert_eq!(bridge.next_lines().unwrap().1, "<bob> one\n<Ada> two");
+    // From now on, together with the others.
+    let request = bridge.next(now).unwrap();
+    assert_eq!(request.job, Job::Sync);
+    assert!(request.path.contains("%21a%3Ax") && request.path.contains("since=s4"));
+}
+
+#[test]
+fn what_cannot_be_read_later_is_told() {
+    let now = NOW + 2000;
+    let many = vec![message("@ada:x", now, "hi"); PER_ANSWER].join(",");
+    for (answer, lines) in [
+        (failure(TOO_LARGE), 1),
+        (failure(NO_ANSWER), 1),
+        (answer(403, "{}"), 1),
+        (
+            answer(200, &format!(r#"{{"chunk":[{many}]}}"#)),
+            1 + PER_ANSWER,
+        ),
+        (answer(200, r#"{"chunk":[]}"#), 0),
+    ] {
+        let mut bridge = behind();
+        step(&mut bridge, now, Job::CatchUp(0), &answer);
+        assert_eq!(bridge.lines.len(), lines);
+        let first = bridge.lines.front().map(|(_, line)| line.as_str());
+        let missing = "(Some messages from Matrix are missing here.)";
+        assert_eq!(first, (lines > 0).then_some(missing));
+        assert_eq!(bridge.next(now).map(|r| r.job), Some(Job::Sync));
+    }
+}
+
+#[test]
+fn a_room_belongs_to_one_channel() {
+    let mut bridge = reading();
+    bridge.links[1].id = None;
+    let same = answer(200, r#"{"room_id":"!a:x"}"#);
+    step(&mut bridge, NOW, Job::Join(1), &same);
+    assert!(bridge.links[1].ready().is_none());
+    assert_eq!(bridge.links[0].ready(), Some("!a:x"));
+    let request = bridge.next(NOW + 1000).map(|r| r.job);
+    assert_eq!(request, Some(Job::Sync));
+    // The first one may ask again.
+    bridge.links[0].in_doubt = true;
+    step(&mut bridge, NOW, Job::Join(0), &same);
+    assert_eq!(bridge.links[0].ready(), Some("!a:x"));
+}
+
+#[test]
+fn a_message_that_has_to_wait_does_not_stop_other_rooms() {
+    let mut bridge = reading();
+    hear(&mut bridge, "#a", "ada", false, "first");
+    let failed = step(&mut bridge, NOW, Job::Send(0), &answer(502, "{}"));
+    bridge.links[0].is_plain = false;
+    step(&mut bridge, NOW, Job::Look(0), &answer(502, "{}"));
+    hear(&mut bridge, "#b", "ada", false, "second");
+    let now = NOW + 2000;
+    let other = step(&mut bridge, now, Job::Send(1), &answer(200, "{}"));
+    assert!(other.path.contains("%21b%3Ax"));
+    step(&mut bridge, now, Job::Look(0), &plain());
+    let again = step(&mut bridge, now, Job::Send(0), &answer(200, "{}"));
+    assert_eq!(failed, again);
+    assert_ne!(bridge.next(now).map(|r| r.job), Some(Job::Send(0)));
+}
+
+#[test]
+fn many_long_messages_are_shown_bit_by_bit() {
+    let mut bridge = reading();
+    let long = message("@ada:x", NOW, &"word ".repeat(400));
+    let events = vec![long; 10].join(",");
+    bridge.asked(8, Job::Sync, NOW);
+    bridge.answered(8, &news("!a:x", &events), NOW);
+    let now = NOW + 1000;
+    for left in [6, 2, 0] {
+        assert!(bridge.next(now).is_none(), "nothing more until then");
+        bridge.show_unread();
+        assert_eq!(bridge.unread.len(), left);
+    }
+    assert_eq!(bridge.lines.len(), 10 * bridge.max_lines);
+    assert_eq!(bridge.next(now).map(|r| r.job), Some(Job::Sync));
 }
 
 #[test]

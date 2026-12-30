@@ -4,7 +4,7 @@ use plugin_common::shorten;
 
 use ferrixd_plugin::json::Reader;
 
-use crate::MAX_ESCAPES;
+use crate::MAX_TEXT_ESCAPES;
 
 /// The server cuts what its bot says after so many bytes.
 const LINE: usize = 400;
@@ -24,6 +24,9 @@ pub struct Body {
     pub joined: Vec<Room>,
     /// Rooms in which the account is no longer.
     pub left: Vec<String>,
+    /// What was asked of one room only, the latest first, and who wrote it.
+    pub chunk: Vec<Event>,
+    pub state: Vec<Event>,
 }
 
 /// The news of a room.
@@ -36,7 +39,7 @@ pub struct Room {
     pub timeline: Vec<Event>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Event {
     pub kind: String,
     pub sender: String,
@@ -45,7 +48,7 @@ pub struct Event {
     pub content: Content,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Content {
     pub displayname: String,
     msgtype: String,
@@ -61,7 +64,7 @@ impl Body {
     /// `None` if it is no JSON.
     pub fn read(text: &str) -> Option<Self> {
         let mut body = Self::default();
-        let mut reader = Reader::new(text).max_escapes(MAX_ESCAPES);
+        let mut reader = Reader::new(text).max_escapes(MAX_TEXT_ESCAPES);
         reader.object(|key, r| match key {
             "errcode" => body.errcode = r.string().into_owned(),
             "error" => body.error = r.string().into_owned(),
@@ -69,6 +72,8 @@ impl Body {
             "user_id" => body.user_id = r.string().into_owned(),
             "room_id" => body.room_id = r.string().into_owned(),
             "next_batch" => body.next_batch = r.string().into_owned(),
+            "chunk" => r.array(|r| body.chunk.push(Event::read(r))),
+            "state" => r.array(|r| body.state.push(Event::read(r))),
             "rooms" => r.object(|key, r| match key {
                 "join" => r.object(|id, r| body.joined.push(Room::read(id, r))),
                 "leave" => r.object(|id, r| {
@@ -121,6 +126,11 @@ impl Event {
 }
 
 impl Content {
+    /// About how long it is.
+    pub fn size(&self) -> usize {
+        self.body.len() + self.new.as_ref().map_or(0, |new| new.body.len())
+    }
+
     fn read(r: &mut Reader, outer: bool) -> Self {
         let mut content = Self::default();
         r.object(|key, r| match key {
@@ -209,14 +219,28 @@ fn without_quote(body: &str) -> &str {
 
 /// Without control characters, so no formatting codes or CTCP either.
 pub fn clean(text: &str) -> String {
-    // Those beyond ASCII begin with 0xc2. Most lines have none.
-    if !text.bytes().any(|b| b < 0x20 || b == 0x7f || b == 0xc2) {
-        return text.to_owned();
+    // What is between them is copied as a whole: one character after the other
+    // takes many times as many instructions.
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for (i, byte) in bytes.iter().enumerate() {
+        let len = match byte {
+            0..0x20 | 0x7f => 1,
+            // U+0080 to U+009F
+            0xc2 if bytes.get(i + 1).is_some_and(|next| *next < 0xa0) => 2,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&text[start..i]);
+        }
+        if *byte == b'\t' {
+            out.push(' ');
+        }
+        start = i + len;
     }
-    text.chars()
-        .map(|c| if c == '\t' { ' ' } else { c })
-        .filter(|c| !c.is_control())
-        .collect()
+    out.push_str(&text[start..]);
+    out
 }
 
 /// A name that fits between `<` and `>`. Anybody can call themselves anything:
@@ -224,8 +248,17 @@ pub fn clean(text: &str) -> String {
 /// seen.
 pub fn name(display: &str, user: &str) -> String {
     let safe = |name: &str| {
-        let name = clean(&shorten(name, 200)).replace(['<', '>'], "");
-        shorten(name.replace(is_hidden, "").trim(), MAX_NAME)
+        let mut safe = String::with_capacity(name.len().min(200));
+        for c in name.chars().take(200) {
+            match c {
+                '\t' => safe.push(' '),
+                ' '..='~' if c != '<' && c != '>' => safe.push(c),
+                '\0'..='\u{9f}' => {}
+                _ if is_hidden(c) => {}
+                _ => safe.push(c),
+            }
+        }
+        shorten(safe.trim(), MAX_NAME)
     };
     let local = user.trim_start_matches('@').split(':').next();
     [display, local.unwrap_or_default()]
@@ -363,6 +396,16 @@ mod tests {
             (cat.file.as_deref(), cat.text.as_str()),
             (Some("1.jpg"), "My cat")
         );
+    }
+
+    #[test]
+    fn control_characters_are_left_out() {
+        assert_eq!(clean("plain ü €"), "plain ü €");
+        assert_eq!(
+            clean("\u{2}a\tb\u{7f}\u{80}\u{9f}c\u{a0}\u{fc}\u{1}"),
+            "a bc\u{a0}\u{fc}"
+        );
+        assert_eq!(clean("\u{3}\u{85}"), "");
     }
 
     #[test]
