@@ -333,6 +333,7 @@ fn what_came_while_a_room_was_left_out_is_read_later() {
     let ada = r#"{"type":"m.room.member","state_key":"@ada:x","content":{"displayname":"Ada"}}"#;
     let chunk = format!(r#"{{"chunk":[{}],"state":[{ada}]}}"#, events.join(","));
     step(&mut bridge, now, Job::CatchUp(0), &answer(502, "{}"));
+    assert!(bridge.describe("#a").contains("interrupted"));
     // That does not stop the others, so there is more to ask for.
     let other = answer(200, r#"{"next_batch":"s4"}"#);
     let request = step(&mut bridge, now, Job::Sync, &other);
@@ -340,8 +341,13 @@ fn what_came_while_a_room_was_left_out_is_read_later() {
     let now = now + 2000;
     let request = step(&mut bridge, now, Job::CatchUp(0), &answer(200, &chunk));
     assert!(request.path.starts_with("rooms/%21a%3Ax/messages?dir=b&"));
-    assert!(request.path.contains("&from=s4&to=s1&"), "{}", request.path);
+    assert!(request.path.contains("&from=s3&to=s1&"), "{}", request.path);
     assert_eq!(bridge.next_lines().unwrap().1, "<bob> one\n<Ada> two");
+    // The others were read further in between.
+    let nothing = answer(200, r#"{"chunk":[]}"#);
+    let request = step(&mut bridge, now, Job::CatchUp(0), &nothing);
+    assert!(request.path.contains("&from=s4&to=s3&"), "{}", request.path);
+    assert!(!bridge.describe("#a").contains("interrupted"));
     // From now on, together with the others.
     let request = bridge.next(now).unwrap();
     assert_eq!(request.job, Job::Sync);
@@ -357,9 +363,10 @@ fn what_cannot_be_read_later_is_told() {
         (failure(NO_ANSWER), 1),
         (answer(403, "{}"), 1),
         (
-            answer(200, &format!(r#"{{"chunk":[{many}]}}"#)),
+            answer(200, &format!(r#"{{"chunk":[{many}],"end":"e"}}"#)),
             1 + PER_ANSWER,
         ),
+        (answer(200, &format!(r#"{{"chunk":[{many}]}}"#)), PER_ANSWER),
         (answer(200, r#"{"chunk":[]}"#), 0),
     ] {
         let mut bridge = behind();
@@ -367,9 +374,49 @@ fn what_cannot_be_read_later_is_told() {
         assert_eq!(bridge.lines.len(), lines);
         let first = bridge.lines.front().map(|(_, line)| line.as_str());
         let missing = "(Some messages from Matrix are missing here.)";
-        assert_eq!(first, (lines > 0).then_some(missing));
+        assert_eq!(first == Some(missing), lines % PER_ANSWER == 1);
         assert_eq!(bridge.next(now).map(|r| r.job), Some(Job::Sync));
     }
+}
+
+#[test]
+fn an_answer_can_hold_less_than_there_is() {
+    let now = NOW + 2000;
+    let page = |text: &str, end: &str| {
+        let event = message("@ada:x", now, text);
+        answer(200, &format!(r#"{{"chunk":[{event}],"end":"{end}"}}"#))
+    };
+    let mut bridge = behind();
+    let first = step(&mut bridge, now, Job::CatchUp(0), &page("three", "e1"));
+    assert!(first.path.contains("&limit=20&from=s3&to=s1&"));
+    assert!(bridge.lines.is_empty(), "the older ones come first");
+    // A failure in between does not lose what is there.
+    step(&mut bridge, now, Job::CatchUp(0), &answer(502, "{}"));
+    let now = now + 2000;
+    let second = step(&mut bridge, now, Job::CatchUp(0), &page("two", "e2"));
+    assert!(second.path.contains("&limit=19&from=e1&to=s1&"));
+    let last = answer(200, r#"{"chunk":[]}"#);
+    step(&mut bridge, now, Job::CatchUp(0), &last);
+    let lines = bridge.next_lines().unwrap().1;
+    assert_eq!(lines, "<Ada L.> two\n<Ada L.> three");
+
+    // Older ones than are shown are not asked for.
+    let mut bridge = behind();
+    let old = message("@ada:x", now - MAX_AGE - 1, "old");
+    let old = answer(200, &format!(r#"{{"chunk":[{old}],"end":"e1"}}"#));
+    step(&mut bridge, now, Job::CatchUp(0), &old);
+    assert!(bridge.lines.is_empty());
+    assert_eq!(bridge.next(now).map(|r| r.job), Some(Job::Sync));
+
+    // And it does not go on for ever.
+    let mut bridge = behind();
+    for i in 0..MAX_ANSWERS {
+        let empty = answer(200, &format!(r#"{{"chunk":[],"end":"e{i}"}}"#));
+        step(&mut bridge, now, Job::CatchUp(0), &empty);
+    }
+    let missing = "(Some messages from Matrix are missing here.)";
+    assert_eq!(bridge.next_lines().unwrap().1, missing);
+    assert_eq!(bridge.next(now).map(|r| r.job), Some(Job::Sync));
 }
 
 #[test]
@@ -554,7 +601,7 @@ fn answers_can_get_lost() {
     bridge.tidy(now + LOST + 1);
     assert!(!bridge.is_open(Job::Sync));
     bridge.answered(3, &news("!a:x", &message("@ada:x", now, "late")), now);
-    assert!(bridge.lines.is_empty());
+    assert!(bridge.lines.is_empty() && bridge.unread.is_empty());
 }
 
 #[test]

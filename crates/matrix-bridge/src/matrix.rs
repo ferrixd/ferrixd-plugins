@@ -27,6 +27,8 @@ pub struct Body {
     /// What was asked of one room only, the latest first, and who wrote it.
     pub chunk: Vec<Event>,
     pub state: Vec<Event>,
+    /// Where to go on, if there can be more in front of `chunk`.
+    pub end: String,
 }
 
 /// The news of a room.
@@ -74,6 +76,7 @@ impl Body {
             "next_batch" => body.next_batch = r.string().into_owned(),
             "chunk" => r.array(|r| body.chunk.push(Event::read(r))),
             "state" => r.array(|r| body.state.push(Event::read(r))),
+            "end" => body.end = r.string().into_owned(),
             "rooms" => r.object(|key, r| match key {
                 "join" => r.object(|id, r| body.joined.push(Room::read(id, r))),
                 "leave" => r.object(|id, r| {

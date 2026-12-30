@@ -25,7 +25,6 @@ mod matrix;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
-use std::mem;
 use std::ops::Range;
 
 use ferrixd_plugin::json::{self, Reader};
@@ -121,8 +120,8 @@ struct Link {
     /// How far the room was read, while the others are read without it: what
     /// came since then has to be asked for.
     behind: Option<String>,
-    /// To where that was asked for.
-    until: String,
+    /// What was found of it so far.
+    found: Option<Found>,
     /// What the log has said about it. Once is enough.
     said: String,
 }
@@ -192,6 +191,18 @@ struct Request {
     /// After `/_matrix/client/v3/`.
     path: String,
     body: String,
+}
+
+/// What came in a room while the others were read without it. It is asked for
+/// from the latest to the oldest, and an answer can hold less than there is.
+struct Found {
+    /// Up to where the room is read then.
+    until: String,
+    /// Where to go on.
+    from: String,
+    answers: usize,
+    /// The latest first.
+    events: Vec<Event>,
 }
 
 /// An event on its way. The number is the same if it is sent again, so that
@@ -345,7 +356,7 @@ fn read_links(setting: &str, news: &mut Vec<(fx::Level, String)>) -> Vec<Link> {
             waiting: VecDeque::new(),
             sending: None,
             behind: None,
-            until: String::new(),
+            found: None,
             said: String::new(),
         });
     }
@@ -359,6 +370,8 @@ const EVENTS: &str =
     r#""types":["m.room.message","m.sticker","m.room.encryption","m.room.encrypted"]"#;
 /// So many of them are read at once.
 const PER_ANSWER: usize = 20;
+/// So many answers, at most, to read what a room has missed.
+const MAX_ANSWERS: usize = 5;
 
 /// For a path or a query.
 fn quoted(text: &str) -> String {
@@ -460,19 +473,28 @@ impl Bridge {
                 continue;
             }
             let link = &mut self.links[i];
-            if link.behind.as_ref() == Some(&self.since) {
+            if link.found.is_none() && link.behind.as_ref() == Some(&self.since) {
                 link.behind = None;
             }
-            if let (Some(id), Some(from)) = (link.ready(), &link.behind) {
+            if link.ready().is_none() || link.behind.is_none() {
+                continue;
+            }
+            let found = link.found.get_or_insert_with(|| Found {
+                until: self.since.clone(),
+                from: self.since.clone(),
+                answers: 0,
+                events: Vec::new(),
+            });
+            let limit = PER_ANSWER - found.events.len();
+            let from = quoted(&found.from);
+            if let (Some(id), Some(to)) = (link.ready(), &link.behind) {
                 let filter = format!(r#"{{{EVENTS},"lazy_load_members":true}}"#);
                 let path = format!(
-                    "rooms/{}/messages?dir=b&limit={PER_ANSWER}&from={}&to={}&filter={}",
+                    "rooms/{}/messages?dir=b&limit={limit}&from={from}&to={}&filter={}",
                     quoted(id),
-                    quoted(&self.since),
-                    quoted(from),
+                    quoted(to),
                     quoted(&filter)
                 );
-                link.until.clone_from(&self.since);
                 return Some(Request {
                     job,
                     method: "GET",
@@ -692,6 +714,7 @@ impl Bridge {
                 // nor does an answer that is still to come.
                 if joined.id.is_some() {
                     joined.behind = None;
+                    joined.found = None;
                 }
                 joined.id = Some(id.clone());
                 joined.is_plain = false;
@@ -745,18 +768,37 @@ impl Bridge {
             self.stumble(link, &what, answer, now);
             return;
         }
-        // The others may have been read further since.
-        let caught_up = &mut self.links[link];
-        caught_up.behind = Some(mem::take(&mut caught_up.until));
-        caught_up.patience = Patience::default();
+        self.learn_names(&body.state);
+        let late = &mut self.links[link];
+        let Some(mut found) = late.found.take() else {
+            return;
+        };
+        late.patience = Patience::default();
+        found.answers += 1;
+        found.events.extend(body.chunk.iter().cloned());
+        found.events.truncate(PER_ANSWER);
+        // Those before one that is too old would not be shown anyway.
+        let is_old = |event: &Event| now - event.sent > MAX_AGE;
+        let there_is_more = !found.events.last().is_some_and(is_old)
+            && !body.end.is_empty()
+            && body.end != found.from
+            && late.behind.as_ref() != Some(&body.end);
         if answer.is_ok() {
-            caught_up.said.clear();
-            let limited = body.chunk.len() >= PER_ANSWER;
-            self.read_room(link, &body.state, body.chunk.iter().rev(), limited, now);
+            late.said.clear();
+            if there_is_more && found.events.len() < PER_ANSWER && found.answers < MAX_ANSWERS {
+                found.from.clone_from(&body.end);
+                late.found = Some(found);
+                return;
+            }
         } else {
             self.complain(link, format!("lost messages: {}", answer.error));
-            self.put(link, MISSING.get());
         }
+        // The others may have been read further since.
+        self.links[link].behind = Some(found.until);
+        if there_is_more || !answer.is_ok() {
+            self.miss(link);
+        }
+        self.read_room(link, found.events.iter().rev(), now);
     }
 
     /// What was asked about the room of a link does not matter any more.
@@ -793,6 +835,7 @@ impl Bridge {
         left.retry_at = now + LONG_WAIT;
         left.sending = None;
         left.behind = None;
+        left.found = None;
         self.forget(link);
         self.complain(link, why);
     }
@@ -860,7 +903,13 @@ impl Bridge {
         }
         for room in answer.body.joined.iter().filter(|_| !first) {
             if let Some(link) = self.link_of(&room.id) {
-                self.read_room(link, &room.state, room.timeline.iter(), room.limited, now);
+                self.learn_names(&room.state);
+                // Fine if the first is so old that those before it would not be shown.
+                let oldest = room.timeline.first().map_or(0, |event| event.sent);
+                if room.limited && now - oldest <= MAX_AGE {
+                    self.miss(link);
+                }
+                self.read_room(link, room.timeline.iter(), now);
             }
         }
     }
@@ -876,16 +925,7 @@ impl Bridge {
         }
     }
 
-    /// The news of a room. `limited`: there were more before these.
-    fn read_room<'a>(
-        &mut self,
-        link: usize,
-        state: &[Event],
-        timeline: impl Iterator<Item = &'a Event>,
-        limited: bool,
-        now: i64,
-    ) {
-        let mut timeline = timeline.peekable();
+    fn learn_names(&mut self, state: &[Event]) {
         if self.names.len() > 500 {
             self.names.clear();
         }
@@ -893,16 +933,20 @@ impl Bridge {
             let name = matrix::name(&event.content.displayname, &event.state_key);
             self.names.insert(event.state_key.clone(), name);
         }
-        // Fine if the first is so old that those before it would not be shown.
-        let oldest = timeline.peek().map_or(0, |event| event.sent);
-        if limited && now - oldest <= MAX_AGE {
-            self.unread.push_back(Unread {
-                link,
-                name: String::new(),
-                event: None,
-            });
-        }
-        for event in timeline {
+    }
+
+    /// Tell the channel that messages are missing here.
+    fn miss(&mut self, link: usize) {
+        self.unread.push_back(Unread {
+            link,
+            name: String::new(),
+            event: None,
+        });
+    }
+
+    /// The news of a room, the oldest first.
+    fn read_room<'a>(&mut self, link: usize, news: impl Iterator<Item = &'a Event>, now: i64) {
+        for event in news {
             let sender = event.sender.as_str();
             if event.kind.starts_with("m.room.encrypt") {
                 // Anybody can claim that: ask the homeserver. Until it answers,
@@ -1055,6 +1099,7 @@ impl Bridge {
         };
         let works = link.ready().is_some()
             && link.muted_until == 0
+            && link.patience.step == 0
             && self.reading.step == 0
             && self.writing.step == 0;
         let text = if works { LINKED } else { WAITING };
