@@ -1,7 +1,7 @@
 name = "remind"
 summary = "Reminds people of something later, in the channel or in private"
 kind = "official"
-version = "3.0.0"
+version = "3.1.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/remind"

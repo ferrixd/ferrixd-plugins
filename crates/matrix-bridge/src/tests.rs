@@ -1,0 +1,319 @@
+use super::*;
+use ferrixd_plugin::{Json, json};
+
+const NOW: i64 = 1_000_000_000;
+
+fn answer(status: i64, body: &str) -> Answer {
+    let event = json::object([("status", status.into()), ("body", body.into())]);
+    Answer::read(&event.to_json()).1
+}
+
+fn failure(error: &str) -> Answer {
+    Answer::none(error)
+}
+
+/// Ask what is to be asked now, and answer it.
+fn step(bridge: &mut Bridge, now: i64, job: Job, with: &Answer) -> Request {
+    let request = bridge.next(now).unwrap();
+    assert_eq!(request.job, job);
+    bridge.asked(7, job, now);
+    bridge.answered(7, with, now);
+    request
+}
+
+/// A bridge that has entered `!a:x` and `!b:x`.
+fn connected() -> Bridge {
+    let mut bridge = Bridge {
+        links: read_links("#a=#a:x, #B=!b:x", &mut Vec::new()),
+        max_lines: 3,
+        ..Bridge::default()
+    };
+    let me = answer(200, r#"{"user_id":"@bot:x"}"#);
+    assert_eq!(
+        step(&mut bridge, NOW, Job::WhoAmI, &me).path,
+        "account/whoami"
+    );
+    let entered = answer(200, r#"{"room_id":"!a:x"}"#);
+    let request = step(&mut bridge, NOW, Job::Join(0), &entered);
+    assert_eq!(request.path, "join/%23a%3Ax");
+    let entered = answer(200, r#"{"room_id":"!b:x"}"#);
+    step(&mut bridge, NOW, Job::Join(1), &entered);
+    bridge
+}
+
+/// One that has also read once.
+fn reading() -> Bridge {
+    let mut bridge = connected();
+    let first = answer(200, r#"{"next_batch":"s1","rooms":{}}"#);
+    let request = step(&mut bridge, NOW, Job::Sync, &first);
+    assert!(!request.path.contains("since"), "{}", request.path);
+    bridge
+}
+
+fn hear(bridge: &mut Bridge, channel: &str, nick: &str, bot: bool, text: &str) {
+    assert!(bridge.heard(channel, || Line::read(nick, bot, text)));
+}
+
+fn news(room: &str, events: &str) -> Answer {
+    let ada = r#"{"type":"m.room.member","state_key":"@ada:x","content":{"displayname":"Ada L."}}"#;
+    answer(
+        200,
+        &format!(
+            r#"{{"next_batch":"s2","rooms":{{"join":{{"{room}":{{"state":{{"events":[{ada}]}},"timeline":{{"events":[{events}]}}}}}}}}}}"#
+        ),
+    )
+}
+
+fn message(sender: &str, sent: i64, body: &str) -> String {
+    format!(
+        r#"{{"type":"m.room.message","sender":"{sender}","origin_server_ts":{sent},"content":{{"msgtype":"m.text","body":"{body}"}}}}"#
+    )
+}
+
+#[test]
+fn answers_of_ferrixd_are_read() {
+    let event = r#"{"body":"{\"error\":\"a \\\"b\\\"\",\"errcode\":\"M_X\",\"id\":3}","headers":{"retry-after":"7"},"id":12,"status":429}"#;
+    let (id, answer) = Answer::read(event);
+    assert_eq!((id, answer.status, answer.wait), (12, 429, 7000));
+    assert_eq!(answer.error, r#"429 M_X a "b""#);
+    let (id, answer) = Answer::read(r#"{"error":"timed out","id":3}"#);
+    assert_eq!((id, answer.status), (3, 0));
+    assert_eq!(answer.error, "timed out");
+    for body in ["x".repeat(MAX_ANSWER), "\n".repeat(9000)] {
+        let event = json::object([("body", body.into()), ("id", 4.into())]);
+        let (id, answer) = Answer::read(&event.to_json());
+        assert_eq!((id, answer.error.as_str()), (4, TOO_LARGE));
+    }
+}
+
+#[test]
+fn the_setting_is_read() {
+    let mut news = Vec::new();
+    let links = read_links(
+        "#Lobby = #lobby:x, #a=!AbC:x,, #b, #c=nonsense, #a=!other:x, #d=!AbC:x",
+        &mut news,
+    );
+    let pairs: Vec<_> = links
+        .iter()
+        .map(|l| (l.channel.as_str(), l.room.as_str()))
+        .collect();
+    assert_eq!(pairs, [("#lobby", "#lobby:x"), ("#a", "!AbC:x")]);
+    assert_eq!(news.len(), 4);
+}
+
+#[test]
+fn paths_are_quoted() {
+    assert_eq!(quoted("!a/ü:x-1"), "%21a%2F%C3%BC%3Ax-1");
+}
+
+#[test]
+fn messages_go_to_the_room_one_after_the_other() {
+    let mut bridge = reading();
+    hear(&mut bridge, "#A", "ada", false, "one");
+    let first = bridge.next(NOW).unwrap();
+    assert_eq!((first.job, first.method), (Job::Send, "PUT"));
+    assert!(
+        first
+            .path
+            .starts_with("rooms/%21a%3Ax/send/m.room.message/ferrixd-")
+    );
+    bridge.asked(1, Job::Send, NOW);
+
+    // While it is on its way, others wait, and go together.
+    hear(&mut bridge, "#a", "ada", false, "two");
+    hear(&mut bridge, "#a", "bob", false, "three");
+    hear(&mut bridge, "#a", "karma", true, "four");
+    assert_ne!(bridge.next(NOW).map(|r| r.job), Some(Job::Send));
+    bridge.answered(1, &answer(200, "{}"), NOW);
+    let body = |request: Request| Json::parse(&request.body).unwrap().str("body").to_owned();
+    let second = step(&mut bridge, NOW, Job::Send, &answer(200, "{}"));
+    assert_ne!(first.path, second.path);
+    assert_eq!(body(second), "<ada> two\n<bob> three");
+    let third = step(&mut bridge, NOW, Job::Send, &answer(200, "{}"));
+    assert_eq!(body(third), "<karma> four");
+    assert!(!bridge.heard("#other", || panic!("not ours")));
+}
+
+#[test]
+fn what_fails_is_sent_again_with_the_same_number() {
+    let mut bridge = reading();
+    hear(&mut bridge, "#a", "ada", false, "hi");
+    let slower = answer(
+        429,
+        r#"{"errcode":"M_LIMIT_EXCEEDED","retry_after_ms":9000}"#,
+    );
+    let first = step(&mut bridge, NOW, Job::Send, &slower);
+    assert_ne!(bridge.next(NOW + 8999).map(|r| r.job), Some(Job::Send));
+    let second = step(&mut bridge, NOW + 9000, Job::Send, &failure("timed out"));
+    assert_eq!(first, second);
+
+    // What the room will never take is dropped.
+    step(&mut bridge, NOW + 20_000, Job::Send, &answer(413, "{}"));
+    assert_ne!(bridge.next(NOW + 20_000).map(|r| r.job), Some(Job::Send));
+
+    // Not in the room any more: enter it again later.
+    hear(&mut bridge, "#a", "ada", false, "hi");
+    step(&mut bridge, NOW + 20_000, Job::Send, &answer(403, "{}"));
+    hear(&mut bridge, "#a", "ada", false, "still here");
+    assert_eq!(bridge.next(NOW + 20_000).map(|r| r.job), Some(Job::Sync));
+    let later = NOW + 20_000 + LONG_WAIT;
+    assert_eq!(bridge.next(later).map(|r| r.job), Some(Job::Join(0)));
+}
+
+#[test]
+fn messages_come_to_the_channel() {
+    let mut bridge = reading();
+    bridge.ignore = vec!["@spam:x".to_owned()];
+    let now = NOW + 1000;
+    assert!(
+        bridge.next(now - 1).is_none(),
+        "not more than once a second"
+    );
+    let events = [
+        message("@ada:x", now, r"one\ntwo"),
+        message("@bot:x", now, "our own"),
+        message("@Spam:x", now, "ignored"),
+        message("@bob:x", now - MAX_AGE - 1, "long ago"),
+        message("@bob:x", now, "hi"),
+        message("@bob:x", now, "?").replace("m.room.message", "m.room.encrypted"),
+        message("@bob:x", now, "?").replace("m.room.message", "m.room.encrypted"),
+    ];
+    bridge.news.clear();
+    let request = step(
+        &mut bridge,
+        now,
+        Job::Sync,
+        &news("!b:x", &events.join(",")),
+    );
+    assert!(request.path.contains("&timeout=25000&since=s1"));
+    let (channel, text, count) = bridge.next_lines().unwrap();
+    assert_eq!((channel, count), ("#b", 3));
+    assert_eq!(text, "<Ada L.> one\n<Ada L.> two\n<bob> hi");
+    assert_eq!(bridge.news.len(), 1, "encrypted, said once");
+    assert_eq!(bridge.since, "s2");
+
+    // A room that is none of ours.
+    bridge.lines.clear();
+    let foreign = news("!c:x", &message("@ada:x", now, "hi"));
+    step(&mut bridge, now + 1000, Job::Sync, &foreign);
+    assert!(bridge.next_lines().is_none());
+}
+
+#[test]
+fn pictures_and_edits_are_told() {
+    let mut bridge = reading();
+    let mut show = |file: Option<&str>, edited, text: &str| {
+        let said = Said {
+            action: false,
+            edited,
+            file: file.map(str::to_owned),
+            text: text.to_owned(),
+        };
+        bridge.show(0, "ada", &said);
+        bridge.lines.pop_back().unwrap().1
+    };
+    assert_eq!(show(Some("1.jpg"), false, ""), "<ada> [file: 1.jpg]");
+    assert_eq!(show(Some("1.jpg"), false, "Cat"), "<ada> [file: 1.jpg] Cat");
+    assert_eq!(show(None, true, "new"), "<ada> new (edited)");
+}
+
+#[test]
+fn what_cannot_be_read_is_skipped() {
+    let mut bridge = reading();
+    let (mut now, large) = (NOW, failure("HTTP response too large"));
+    for limit in [20, 4, 1] {
+        now += 1000;
+        let request = step(&mut bridge, now, Job::Sync, &large);
+        let limit = quoted(&format!(r#""limit":{limit}}}"#));
+        assert!(request.path.contains(&limit), "{}", request.path);
+    }
+    now += LONG_WAIT;
+    let request = step(&mut bridge, now, Job::Sync, &news("!a:x", ""));
+    assert!(!request.path.contains("since"));
+    assert_eq!((bridge.since.as_str(), bridge.tries), ("s2", 0));
+
+    // Any other failure does not lose the place.
+    for _ in 0..5 {
+        now += LONG_WAIT;
+        let request = step(&mut bridge, now, Job::Sync, &failure("connection refused"));
+        assert!(request.path.contains("since=s2"));
+    }
+}
+
+#[test]
+fn a_new_token_is_asked_for_who_it_is() {
+    let mut bridge = reading();
+    let now = NOW + 1000;
+    step(&mut bridge, now, Job::Sync, &answer(401, "{}"));
+    assert!(bridge.next(now + LONG_WAIT - 1).is_none());
+    assert_eq!(
+        bridge.next(now + LONG_WAIT).map(|r| r.job),
+        Some(Job::WhoAmI)
+    );
+}
+
+#[test]
+fn a_room_that_is_closed_does_not_stop_the_others() {
+    let mut bridge = connected();
+    bridge.links[0].id = None;
+    step(&mut bridge, NOW, Job::Join(0), &answer(403, "{}"));
+    let request = bridge.next(NOW).unwrap();
+    assert_eq!(request.job, Job::Sync);
+    assert!(request.path.contains("%21b%3Ax") && !request.path.contains("%21a%3Ax"));
+
+    // Thrown out of the other one.
+    let left = answer(200, r#"{"next_batch":"s2","rooms":{"leave":{"!b:x":{}}}}"#);
+    step(&mut bridge, NOW, Job::Sync, &left);
+    assert!(bridge.links.iter().all(|l| l.id.is_none()));
+    assert!(bridge.next(NOW + 1000).is_none());
+}
+
+#[test]
+fn answers_can_get_lost() {
+    let mut bridge = reading();
+    let now = NOW + 1000;
+    assert_eq!(bridge.next(now).map(|r| r.job), Some(Job::Sync));
+    bridge.asked(3, Job::Sync, now);
+    bridge.tidy(now + LOST);
+    assert!(bridge.is_open(Job::Sync));
+    bridge.tidy(now + LOST + 1);
+    assert!(!bridge.is_open(Job::Sync));
+    bridge.answered(3, &news("!a:x", &message("@ada:x", now, "late")), now);
+    assert!(bridge.lines.is_empty());
+}
+
+#[test]
+fn only_so_much_waits() {
+    let mut bridge = reading();
+    for i in 0..=MAX_WAITING {
+        hear(&mut bridge, "#a", "ada", false, &i.to_string());
+    }
+    let waiting = &bridge.links[0].waiting;
+    assert_eq!(
+        (waiting.len(), waiting[0].text.as_str()),
+        (MAX_WAITING, "1")
+    );
+    let said = Said {
+        action: false,
+        edited: false,
+        file: None,
+        text: "hi".to_owned(),
+    };
+    for _ in 0..=MAX_LINES_WAITING {
+        bridge.show(0, "ada", &said);
+    }
+    assert_eq!(bridge.lines.len(), MAX_LINES_WAITING);
+    assert_eq!(bridge.next_lines().unwrap().2, LINES_PER_SAY);
+}
+
+#[test]
+fn people_can_ask_for_the_room() {
+    let mut bridge = reading();
+    assert_eq!(
+        bridge.describe("#A"),
+        "#a is connected with the Matrix room #a:x."
+    );
+    assert!(bridge.describe("#other").contains("not connected"));
+    step(&mut bridge, NOW + 1000, Job::Sync, &failure("away"));
+    assert!(bridge.describe("#a").contains("interrupted"));
+}

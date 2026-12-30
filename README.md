@@ -23,6 +23,7 @@ and the plugins the project maintains.
 | [`48-poll`](CATALOG.md#poll) | `!poll Question? \| Yes \| No` with a time limit, `!vote 1`, or `/vote` unseen by others | `send_message`, `bot` |
 | [`50-seen`](CATALOG.md#seen) | `!seen <nick>` tells when, how and where, never what was said. Quiet about `+s` and `+p` channels, those in `hide_channels`, and people who said `!seen off` | `send_message`, `bot` |
 | [`60-chanbot`](CATALOG.md#chanbot) | A bot keeps channels open that ferrixd would remove when empty, and comes back when it is missing. Gives `+o` to accounts, at the join, the login or with `/op`, and restores `+I` masks after a restart. Only trusted accounts, operators and bots change topic, modes and `+o` or rename a channel, and only they and the bot create one | `bot`, `mode` |
+| [`70-matrix-bridge`](CATALOG.md#matrix-bridge) | Connects channels with Matrix rooms, in both directions, through an account that you make for it. `/matrix` tells which room it is | `http`, `bot` |
 
 They need ferrixd 1.17.0 or newer (plugin ABI 6).
 
@@ -48,20 +49,39 @@ gh attestation verify 20-linkguard.wasm --repo ferrixd/ferrixd-plugins   # built
 you rename a module, use the new name in the manifest and in `[plugins.*]`.
 
 **Bots and commands.** With a bot in `[plugins.bots]`, `raidguard`, `karma`,
-`faq`, `remind`, `poll`, `seen` and `chanbot` offer
+`faq`, `remind`, `poll`, `seen`, `chanbot` and `matrix-bridge` offer
 [commands](https://ferrixd.github.io/ferrixd/guide/bot-commands) that clients
 such as the web client complete and check, and answer in private if one likes.
-Each plugin needs its own bot. All but `chanbot` work without one, too: then the
-server answers the `!` commands. The grant `bot` is needed either way.
+Each plugin needs its own bot. All but `chanbot` and `matrix-bridge` work without
+one, too: then the server answers the `!` commands. The grant `bot` is needed either way.
+
+**Matrix.** `matrix-bridge` needs an account on a homeserver:
+
+1. Make one for it, such as `@irc:example.org`, and invite it to the rooms. Do
+   not use your own: the bridge ignores what its account writes.
+2. Get an access token for it. With a password, this prints one:
+
+   ```sh
+   curl -d '{"type": "m.login.password", "password": "…",
+     "identifier": {"type": "m.id.user", "user": "irc"}}' \
+     https://matrix.example.org/_matrix/client/v3/login
+   ```
+
+3. Put the token into the environment of ferrixd (`MATRIX_TOKEN`), the host of
+   the homeserver into `[plugins.http]`, and the channels with their rooms into
+   `rooms`. If something does not work, the log says what.
+
+Whoever has the token can read and write as this account. Use `https://`, unless
+the homeserver is on the same machine.
 
 **Several servers.** Run plugins that answer in channels (`karma`, `faq`,
-`remind`, `poll`, `seen`) on one server of a network only, or each of them
-answers. `antiflood`, `raidguard`, `linkguard` and `greeter` look after the
+`remind`, `poll`, `seen`) and `matrix-bridge` on one server of a network only, or
+each of them answers or sends. `antiflood`, `raidguard`, `linkguard` and `greeter` look after the
 people of their own server and belong on every one.
 
 **Answers.** `karma`, `faq`, `remind`, `poll` and `seen` answer `!` commands at
 the next timer tick, so they need
-`[plugins] tick_secs = 1`. ferrixd carries out what a plugin wants before it
+`[plugins] tick_secs = 1`, like `matrix-bridge`. ferrixd carries out what a plugin wants before it
 delivers the message that led to it: an immediate answer would stand above the
 question.
 
@@ -99,8 +119,8 @@ python3 scripts/smoke.py --binary /path/to/ferrixd   # all plugins in a real ser
 ```
 
 Each plugin is a crate in `crates/`. `crates/common` holds what they share on top
-of the SDK: settings, texts in two languages, bot commands and delayed answers. Names, grants
-and manifests come from `catalog/*.toml`.
+of the SDK: settings, texts in two languages, bot commands and delayed answers.
+Names, grants and manifests come from `catalog/*.toml`.
 
 ## Versions and releases
 

@@ -1,0 +1,41 @@
+name = "matrix-bridge"
+summary = "Connects channels with Matrix rooms, in both directions"
+kind = "official"
+version = "3.1.0"
+license = "MIT"
+maintainer = "FlauschCode"
+source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/matrix-bridge"
+module = "70-matrix-bridge"
+language = "English, German"
+abi = 6
+ferrixd = "1.17.0"
+capabilities = ["http", "bot"]
+description = """
+**It sends what people write in these channels to a homeserver, and with it to everybody in the room and their servers**: say so in the topic. A message for the operators of a channel only (`@#lobby`) is passed on as well, because ferrixd shows plugins no difference. On Matrix, an account that you make for the bridge speaks; its access token belongs in the environment of ferrixd. Invite it to the rooms that are not public; it enters them by itself. Rooms and messages with end-to-end encryption are not bridged, deletions, reactions and private messages neither. Rules for links and floods do not apply to what comes from Matrix: moderate it there, or use `ignore`. With `[plugins] state_dir`, messages from Matrix of the last ten minutes follow after a restart. Runs on one server of a network only and needs `[plugins] tick_secs = 1`."""
+config = '''
+[plugins]
+tick_secs = 1
+
+[plugins.grants]
+"70-matrix-bridge" = ["http", "bot"]
+
+[plugins.http]
+"70-matrix-bridge" = ["matrix.example.org"]
+
+[plugins.bots."70-matrix-bridge"]
+nick = "matrix"
+channels = ["#lobby"]
+
+[plugins.config."70-matrix-bridge"]
+homeserver = "https://matrix.example.org"
+access_token = "$env:MATRIX_TOKEN"
+rooms = "#lobby=#lobby:example.org"'''
+
+[settings]
+homeserver = "address of the homeserver of the account; its host has to be in `[plugins.http]`, with the port if it is not 443"
+access_token = "access token of the account, best as `$env:NAME`"
+rooms = "`#channel=room` with commas between them, up to 20; a room is an alias (`#lobby:example.org`) or an ID (`!…`)"
+ignore = "Matrix users whose messages are not shown, such as `@bot:example.org`"
+max_lines = "lines that one message from Matrix may take in the channel (6)"
+language = "`en` or `de` (en)"
+"text_*" = "own words for one text: `linked`, `waiting`, `unlinked`, `file`, `edited`, `more`"

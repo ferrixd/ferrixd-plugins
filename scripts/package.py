@@ -33,7 +33,8 @@ def package(entries: list[dict], out: Path, built: Path = BUILT) -> list[Path]:
     out.mkdir(parents=True, exist_ok=True)
     written = []
     for entry in sorted((e for e in entries if "module" in e), key=lambda e: e["module"]):
-        module = (built / f"{catalog.crate_of(entry)}.wasm").read_bytes()
+        # Cargo names a library with `_` where the crate has a `-`.
+        module = (built / f"{catalog.crate_of(entry).replace('-', '_')}.wasm").read_bytes()
         for name, content in (
             (f"{entry['module']}.wasm", module),
             (f"{entry['module']}.plugin.toml", manifest(entry, hashlib.sha256(module).hexdigest()).encode()),

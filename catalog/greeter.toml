@@ -1,7 +1,7 @@
 name = "greeter"
 summary = "Welcomes newcomers once per account or nick, in each channel with its own words"
 kind = "official"
-version = "3.0.0"
+version = "3.1.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/greeter"
