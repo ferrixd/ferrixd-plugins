@@ -1,7 +1,7 @@
 name = "linkguard"
 summary = "Lets only people with an account post links, and closes domains to everybody"
 kind = "official"
-version = "3.0.0"
+version = "3.1.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/linkguard"

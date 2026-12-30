@@ -1,7 +1,7 @@
 name = "raidguard"
 summary = "Closes a channel to guests while many of them rush in"
 kind = "official"
-version = "3.0.0"
+version = "3.1.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/raidguard"

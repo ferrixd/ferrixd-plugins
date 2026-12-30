@@ -5,6 +5,20 @@ All plugins of this repository share one version. The format follows
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-12-30
+
+### Added
+
+- **matrix-bridge**: connects channels with Matrix rooms, in both directions, with
+  names, `/me`, formatting, edits and several lines. It needs an account on a
+  homeserver, and the grants `http` and `bot`. `/matrix` tells which room it is.
+
+### Changed
+
+- All plugins are built with version 1.4 of the SDK, which takes fewer
+  instructions for what the bots say and for HTTP requests. Otherwise, the
+  other plugins did not change.
+
 ## [3.0.0] — 2026-12-29
 
 Four new plugins, commands that clients complete, and more to set in all the
@@ -133,6 +147,7 @@ where it did before. It needs Python 3.11. Stored data stays valid.
 - CI checks formatting and lints, all actions are pinned to commits, and
   Dependabot proposes updates (#6).
 
-[Unreleased]: https://github.com/ferrixd/ferrixd-plugins/compare/v3.0.0...HEAD
+[Unreleased]: https://github.com/ferrixd/ferrixd-plugins/compare/v3.1.0...HEAD
+[3.1.0]: https://github.com/ferrixd/ferrixd-plugins/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/ferrixd/ferrixd-plugins/compare/v2.0.0...v3.0.0
 [2.0.0]: https://github.com/ferrixd/ferrixd-plugins/releases/tag/v2.0.0

@@ -30,6 +30,7 @@ To list your plugin, see [catalog/README.md](catalog/README.md).
 | [karma](#karma) | Counts nick++ and nick--, remembers what for, answers !karma | 6 | ≥ 1.17.0 | `send_message`, `bot` |
 | [linkguard](#linkguard) | Lets only people with an account post links, and closes domains to everybody | 6 | ≥ 1.17.0 | none |
 | [llm-assistant](#llm-assistant) | A bot that answers mentions through an OpenAI-compatible chat API | 4 | ≥ 1.4.0 | `bot`, `http` |
+| [matrix-bridge](#matrix-bridge) | Connects channels with Matrix rooms, in both directions | 6 | ≥ 1.17.0 | `http`, `bot` |
 | [poll](#poll) | Runs polls in a channel, with a time limit and one vote each | 6 | ≥ 1.17.0 | `send_message`, `bot` |
 | [raidguard](#raidguard) | Closes a channel to guests while many of them rush in | 6 | ≥ 1.17.0 | `mode`, `send_notice`, `bot` |
 | [remind](#remind) | Reminds people of something later, in the channel or in private | 6 | ≥ 1.17.0 | `send_message`, `bot` |
@@ -42,7 +43,7 @@ Slows down floods, repeated messages and mass mentions, kicks or bans repeat off
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -82,7 +83,7 @@ Keeps channels open with a bot, gives accounts operator status, protects topic a
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -156,7 +157,7 @@ Answers !rules and the like with texts that editors write in the chat. Up to 100
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -196,7 +197,7 @@ Welcomes newcomers once per account or nick, in each channel with its own words.
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -230,7 +231,7 @@ Counts nick++ and nick--, remembers what for, answers !karma. Only for people wh
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -270,7 +271,7 @@ Lets only people with an account post links, and closes domains to everybody. Li
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -334,13 +335,59 @@ api_key = "$env:OPENAI_API_KEY"
 | `max_tokens` | longest answer, in tokens |
 | `cooldown_secs` | seconds between two questions of one person |
 
+### matrix-bridge
+
+Connects channels with Matrix rooms, in both directions. **It sends what people write in these channels to a homeserver, and with it to everybody in the room and their servers**: say so in the topic. A message for the operators of a channel only (`@#lobby`) is passed on as well, because ferrixd shows plugins no difference. On Matrix, an account that you make for the bridge speaks; its access token belongs in the environment of ferrixd. Invite it to the rooms that are not public; it enters them by itself. Rooms with end-to-end encryption are refused. Encrypted messages of IRC are not passed on, deletions, reactions and private messages neither. Rules for links and floods do not apply to what comes from Matrix: moderate it there, or use `ignore`. With `[plugins] state_dir`, messages from Matrix of the last ten minutes follow after a restart, up to 20 of each room; if there were more, the channel is told. Runs on one server of a network only and needs `[plugins] tick_secs = 1`.
+
+| | |
+| --- | --- |
+| Version | 3.1.0 |
+| Plugin ABI | 6 |
+| ferrixd | 1.17.0 or later |
+| Tested with | the latest ferrixd release, by CI |
+| Grants | `http`, `bot` |
+| License | MIT |
+| Maintainer | FlauschCode, [source](https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/matrix-bridge) |
+| Download | [70-matrix-bridge.wasm](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/70-matrix-bridge.wasm) and [70-matrix-bridge.plugin.toml](https://github.com/ferrixd/ferrixd-plugins/releases/latest/download/70-matrix-bridge.plugin.toml) |
+| Texts in | English, German |
+
+```toml
+[plugins]
+tick_secs = 1
+
+[plugins.grants]
+"70-matrix-bridge" = ["http", "bot"]
+
+[plugins.http]
+"70-matrix-bridge" = ["matrix.example.org"]
+
+[plugins.bots."70-matrix-bridge"]
+nick = "matrix"
+channels = ["#lobby"]
+
+[plugins.config."70-matrix-bridge"]
+homeserver = "https://matrix.example.org"
+access_token = "$env:MATRIX_TOKEN"
+rooms = "#lobby=#lobby:example.org"
+```
+
+| Setting | Meaning |
+| --- | --- |
+| `homeserver` | address of the homeserver of the account; its host has to be in `[plugins.http]`, with the port if it is not 443 |
+| `access_token` | access token of the account, best as `$env:NAME` |
+| `rooms` | `#channel=room` with commas between them, up to 20; a room is an alias (`#lobby:example.org`) or an ID (`!…`) |
+| `ignore` | Matrix users whose messages are not shown, such as `@bot:example.org` |
+| `max_lines` | lines that one message from Matrix may take in the channel (6) |
+| `language` | `en` or `de` (en) |
+| `text_*` | own words for one text: `linked`, `waiting`, `unlinked`, `file`, `edited`, `missing`, `more` |
+
 ### poll
 
 Runs polls in a channel, with a time limit and one vote each. Stores checksums of who voted until the poll ends. Votes with `/vote` are seen by nobody else. Needs `[plugins] tick_secs = 1`. The bot is optional: without `[plugins.bots]`, the server itself answers the `!` commands.
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -380,7 +427,7 @@ Closes a channel to guests while many of them rush in. People with an account al
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -424,7 +471,7 @@ Reminds people of something later, in the channel or in private. Private reminde
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |
@@ -463,7 +510,7 @@ Answers !seen with when and where somebody was last active. Never repeats what w
 
 | | |
 | --- | --- |
-| Version | 3.0.0 |
+| Version | 3.1.0 |
 | Plugin ABI | 6 |
 | ferrixd | 1.17.0 or later |
 | Tested with | the latest ferrixd release, by CI |

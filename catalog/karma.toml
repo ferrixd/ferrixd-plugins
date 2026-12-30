@@ -1,7 +1,7 @@
 name = "karma"
 summary = "Counts nick++ and nick--, remembers what for, answers !karma"
 kind = "official"
-version = "3.0.0"
+version = "3.1.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/karma"

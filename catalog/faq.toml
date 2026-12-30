@@ -1,7 +1,7 @@
 name = "faq"
 summary = "Answers !rules and the like with texts that editors write in the chat"
 kind = "official"
-version = "3.0.0"
+version = "3.1.0"
 license = "MIT"
 maintainer = "FlauschCode"
 source = "https://github.com/ferrixd/ferrixd-plugins/tree/main/crates/faq"

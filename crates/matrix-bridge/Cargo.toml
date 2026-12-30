@@ -1,0 +1,16 @@
+[package]
+name = "matrix-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+ferrixd-plugin.workspace = true
+plugin-common.workspace = true
