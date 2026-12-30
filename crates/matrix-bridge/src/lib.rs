@@ -25,6 +25,7 @@ mod matrix;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 
 use ferrixd_plugin::json::{self, Reader};
 use ferrixd_plugin::{self as fx, HttpError, HttpRequest, log_at};
@@ -103,6 +104,8 @@ struct Link {
     in_doubt: bool,
     /// Not to be entered or looked at before.
     retry_at: i64,
+    /// For that, while the homeserver has trouble with this room only.
+    patience: Patience,
     /// Not to be written to before, as the room refused it. 0: it did not.
     muted_until: i64,
     waiting: VecDeque<Line>,
@@ -114,6 +117,11 @@ impl Link {
     /// The ID if messages may go to and fro.
     fn ready(&self) -> Option<&str> {
         self.id.as_deref().filter(|_| self.is_plain)
+    }
+
+    /// The ID if it is to be asked whether the room is encrypted.
+    fn unclear(&self) -> Option<&str> {
+        self.id.as_deref().filter(|_| !self.is_plain)
     }
 }
 
@@ -287,6 +295,7 @@ fn read_links(setting: &str, news: &mut Vec<(fx::Level, String)>) -> Vec<Link> {
             is_plain: false,
             in_doubt: false,
             retry_at: 0,
+            patience: Patience::default(),
             muted_until: 0,
             waiting: VecDeque::new(),
             said: String::new(),
@@ -368,7 +377,8 @@ impl Bridge {
             });
         }
         for (i, link) in self.links.iter().enumerate() {
-            if let Some(id) = link.id.as_deref().filter(|_| !link.is_plain)
+            if let Some(id) = link.unclear()
+                && link.retry_at <= now
                 && !self.is_open(Job::Look(i))
             {
                 return Some(Request {
@@ -427,8 +437,14 @@ impl Bridge {
 
     /// Wait for news of all rooms.
     fn next_sync(&mut self, now: i64) -> Option<Request> {
-        let entering = |(_, job, _): &(i32, Job, i64)| !matches!(job, Job::Send);
-        if self.open.iter().any(entering) || now - self.last_sync < 1000 {
+        // The rooms begin together, but the others do not wait for one that has
+        // failed.
+        let first = |(_, job, _): &(i32, Job, i64)| match job {
+            Job::Join(link) | Job::Look(link) => self.links[*link].patience.step == 0,
+            Job::Send => false,
+            Job::WhoAmI | Job::Sync => true,
+        };
+        if self.open.iter().any(first) || now - self.last_sync < 1000 {
             return None;
         }
         let ids: Vec<String> = self
@@ -562,12 +578,19 @@ impl Bridge {
     fn joined(&mut self, link: usize, answer: &Answer, now: i64) {
         let id = &answer.body.room_id;
         if answer.is_ok() && !id.is_empty() {
-            self.reading = Patience::default();
-            let link = &mut self.links[link];
-            link.in_doubt = false;
-            link.id = Some(id.clone());
+            let joined = &mut self.links[link];
+            joined.in_doubt = false;
+            joined.patience = Patience::default();
+            if joined.id.as_ref() != Some(id) {
+                // What is known of the room before says nothing of this one,
+                // nor does an answer that is still to come.
+                joined.id = Some(id.clone());
+                joined.is_plain = false;
+                self.open.retain(|(_, job, _)| *job != Job::Look(link));
+            }
         } else if answer.is_passing() {
-            self.trouble(Job::Join(link), answer, now, 0);
+            let what = format!("cannot enter {}", self.links[link].room);
+            self.stumble(link, &what, answer, now);
         } else {
             let room = self.links[link].room.clone();
             self.leave(link, now, format!("cannot enter {room}: {}", answer.error));
@@ -578,16 +601,35 @@ impl Bridge {
     fn looked(&mut self, link: usize, answer: &Answer, now: i64) {
         let room = &self.links[link].room;
         if answer.status == 404 && answer.body.errcode == "M_NOT_FOUND" {
-            self.reading = Patience::default();
-            self.links[link].is_plain = true;
-        } else if answer.is_ok() {
-            let why = format!("{room} is encrypted: the bridge cannot be used there");
-            self.leave(link, now, why);
-        } else if answer.is_passing() {
-            self.trouble(Job::Look(link), answer, now, 0);
+            let link = &mut self.links[link];
+            link.is_plain = true;
+            link.patience = Patience::default();
+            link.said.clear();
+            return;
+        }
+        let unknown = format!("cannot tell if {room} is encrypted");
+        if answer.is_passing() {
+            self.stumble(link, &unknown, answer, now);
+            return;
+        }
+        let why = if answer.is_ok() {
+            format!("{room} is encrypted: the bridge cannot be used there")
         } else {
-            let why = format!("cannot tell if {room} is encrypted: {}", answer.error);
-            self.leave(link, now, why);
+            format!("{unknown}: {}", answer.error)
+        };
+        let channel = &self.links[link].channel;
+        self.lines.retain(|(of, _)| of != channel);
+        self.leave(link, now, why);
+    }
+
+    /// A request for one room failed, but can work later. The others go on.
+    fn stumble(&mut self, link: usize, what: &str, answer: &Answer, now: i64) {
+        let patience = &mut self.links[link].patience;
+        let first = patience.step == 0;
+        patience.lose(now, answer.wait);
+        self.links[link].retry_at = self.links[link].patience.until;
+        if first {
+            self.complain(link, format!("{what}: {}", answer.error));
         }
     }
 
@@ -605,6 +647,7 @@ impl Bridge {
         left.id = None;
         left.is_plain = false;
         left.in_doubt = false;
+        left.patience = Patience::default();
         left.retry_at = now + LONG_WAIT;
         self.complain(link, why);
         if self.sending.as_ref().is_some_and(|s| s.link == link) {
@@ -707,7 +750,8 @@ impl Bridge {
         for event in &room.timeline {
             let sender = event.sender.as_str();
             if event.kind.starts_with("m.room.encrypt") {
-                // Anybody can claim that: ask the homeserver.
+                // Anybody can claim that: ask the homeserver. Until it answers,
+                // the lines for the channel wait, too.
                 self.links[link].is_plain = false;
                 continue;
             }
@@ -769,19 +813,25 @@ impl Bridge {
         true
     }
 
-    /// The next lines for one channel, as many as the bot can say at once.
-    fn next_lines(&self) -> Option<(&str, String, usize)> {
-        let (channel, first) = self.lines.front()?;
-        let (mut text, mut count) = (first.clone(), 1);
-        for (other, line) in self.lines.iter().skip(1).take(LINES_PER_SAY - 1) {
+    /// The next lines for one channel, as many as the bot can say at once, and
+    /// where they are in `lines`.
+    fn next_lines(&self) -> Option<(&str, String, Range<usize>)> {
+        let waits = |channel: &str| {
+            let mut links = self.links.iter();
+            links.any(|l| l.channel == channel && l.unclear().is_some())
+        };
+        let start = self.lines.iter().position(|(of, _)| !waits(of))?;
+        let (channel, first) = &self.lines[start];
+        let (mut text, mut end) = (first.clone(), start + 1);
+        for (other, line) in self.lines.iter().skip(end).take(LINES_PER_SAY - 1) {
             if other != channel || text.len() + 1 + line.len() > MAX_SAY {
                 break;
             }
             text.push('\n');
             text.push_str(line);
-            count += 1;
+            end += 1;
         }
-        Some((channel, text, count))
+        Some((channel, text, start..end))
     }
 
     /// Do what is to be done, as much as the server allows in one call.
@@ -789,7 +839,7 @@ impl Bridge {
         self.tidy(now);
         let mut left = ACTIONS_PER_CALL;
         while left > 0 {
-            let Some((channel, text, count)) = self.next_lines() else {
+            let Some((channel, text, lines)) = self.next_lines() else {
                 break;
             };
             // It may have been kicked, or [plugins.bots] does not name it.
@@ -797,7 +847,7 @@ impl Bridge {
             if missing && (left < 2 || !fx::bot_join(channel)) || !fx::bot_send(channel, &text) {
                 break;
             }
-            self.lines.drain(..count);
+            self.lines.drain(lines);
             left -= 1 + usize::from(missing);
         }
         while left > 0 {

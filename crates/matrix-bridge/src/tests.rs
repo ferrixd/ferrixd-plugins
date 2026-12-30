@@ -227,6 +227,78 @@ fn encrypted_rooms_are_refused() {
 }
 
 #[test]
+fn lines_wait_until_a_room_is_known_to_be_plain() {
+    let lines = |encryption: &Answer| {
+        let mut bridge = reading();
+        bridge.put(1, "other".to_owned());
+        let now = NOW + 1000;
+        let events = [
+            message("@bob:x", now, "?").replace("m.room.message", "m.room.encryption"),
+            message("@ada:x", now, "hi"),
+        ];
+        let answer = news("!a:x", &events.join(","));
+        step(&mut bridge, now, Job::Sync, &answer);
+        bridge.put(1, "more".to_owned());
+        let (channel, text, at) = bridge.next_lines().unwrap();
+        assert_eq!((channel, text.as_str()), ("#b", "other"));
+        bridge.lines.drain(at);
+        let (_, text, at) = bridge.next_lines().unwrap();
+        assert_eq!((text.as_str(), at.clone()), ("more", 1..2));
+        bridge.lines.drain(at);
+        assert!(bridge.next_lines().is_none());
+        step(&mut bridge, now, Job::Look(0), encryption);
+        bridge.next_lines().map(|(_, text, _)| text)
+    };
+    assert_eq!(lines(&plain()).as_deref(), Some("<Ada L.> hi"));
+    assert_eq!(lines(&answer(200, "{}")), None);
+    assert_eq!(lines(&answer(403, "{}")), None);
+}
+
+#[test]
+fn another_room_behind_the_same_name_is_looked_at() {
+    let mut bridge = reading();
+    hear(&mut bridge, "#a", "ada", false, "hi");
+    step(&mut bridge, NOW, Job::Send, &answer(403, "{}"));
+    // Asked about the room before, and still without an answer.
+    bridge.asked(20, Job::Look(0), NOW);
+    let entered = answer(200, r#"{"room_id":"!new:x"}"#);
+    step(&mut bridge, NOW, Job::Join(0), &entered);
+    bridge.answered(20, &plain(), NOW);
+    assert!(bridge.links[0].ready().is_none());
+    let request = step(&mut bridge, NOW, Job::Look(0), &plain());
+    assert!(request.path.contains("%21new%3Ax"), "{}", request.path);
+    assert_eq!(bridge.links[0].ready(), Some("!new:x"));
+}
+
+#[test]
+fn one_room_with_trouble_does_not_stop_the_others() {
+    let failed = answer(502, "{}");
+    for job in [Job::Join(0), Job::Look(0)] {
+        let mut bridge = reading();
+        bridge.links[0].is_plain = false;
+        if job == Job::Join(0) {
+            bridge.links[0].id = None;
+        }
+        let mut now = NOW + 1000;
+        for wait in [2000, 4000, 8000] {
+            step(&mut bridge, now, job, &failed);
+            let quiet = news("!b:x", "");
+            let request = step(&mut bridge, now, Job::Sync, &quiet);
+            assert!(request.path.contains("%21b%3Ax"));
+            assert!(!request.path.contains("%21a%3Ax"));
+            assert_eq!(bridge.next(now + wait - 1).map(|r| r.job), Some(Job::Sync));
+            now += wait;
+        }
+        // Nor while its answer is still to come.
+        assert_eq!(bridge.next(now).map(|r| r.job), Some(job));
+        bridge.asked(21, job, now);
+        assert_eq!(bridge.next(now).map(|r| r.job), Some(Job::Sync));
+        let told = |text: &&(fx::Level, String)| text.1.contains("502");
+        assert_eq!(bridge.news.iter().filter(told).count(), 1);
+    }
+}
+
+#[test]
 fn a_gap_is_told() {
     let mut bridge = reading();
     let mut read = |sent| {
@@ -266,8 +338,8 @@ fn messages_come_to_the_channel() {
         &news("!b:x", &events.join(",")),
     );
     assert!(request.path.contains("&timeout=25000&since=s1"));
-    let (channel, text, count) = bridge.next_lines().unwrap();
-    assert_eq!((channel, count), ("#b", 3));
+    let (channel, text, lines) = bridge.next_lines().unwrap();
+    assert_eq!((channel, lines), ("#b", 0..3));
     assert_eq!(text, "<Ada L.> one\n<Ada L.> two\n<bob> hi");
     assert_eq!(bridge.since, "s2");
 
@@ -382,7 +454,7 @@ fn only_so_much_waits() {
         bridge.show(0, "ada", &said);
     }
     assert_eq!(bridge.lines.len(), MAX_LINES_WAITING);
-    assert_eq!(bridge.next_lines().unwrap().2, LINES_PER_SAY);
+    assert_eq!(bridge.next_lines().unwrap().2, 0..LINES_PER_SAY);
 }
 
 #[test]
