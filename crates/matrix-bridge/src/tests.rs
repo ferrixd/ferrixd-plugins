@@ -72,10 +72,20 @@ fn message(sender: &str, sent: i64, body: &str) -> String {
 
 #[test]
 fn answers_of_ferrixd_are_read() {
-    let event = r#"{"body":"{\"error\":\"a \\\"b\\\"\",\"errcode\":\"M_X\",\"id\":3}","headers":{"retry-after":"7"},"id":12,"status":429}"#;
-    let (id, answer) = Answer::read(event);
+    let body = json::object([
+        ("error", "a \"b\"".into()),
+        ("errcode", "M_X".into()),
+        ("id", 3.into()),
+    ]);
+    let event = json::object([
+        ("body", body.to_json().into()),
+        ("headers", json::object([("retry-after", "7".into())])),
+        ("id", 12.into()),
+        ("status", 429.into()),
+    ]);
+    let (id, answer) = Answer::read(&event.to_json());
     assert_eq!((id, answer.status, answer.wait), (12, 429, 7000));
-    assert_eq!(answer.error, r#"429 M_X a "b""#);
+    assert_eq!(answer.error, "429 M_X a \"b\"");
     let (id, answer) = Answer::read(r#"{"error":"timed out","id":3}"#);
     assert_eq!((id, answer.status), (3, 0));
     assert_eq!(answer.error, "timed out");
