@@ -13,7 +13,11 @@ All plugins of this repository share one version. The format follows
   names, `/me`, formatting, edits and several lines. It needs an account on a
   homeserver, and the grants `http` and `bot`. `/matrix` tells which room it is.
 
-The other plugins did not change.
+### Changed
+
+- All plugins are built with version 1.4 of the SDK, which takes fewer
+  instructions for what the bots say and for HTTP requests. Otherwise, the
+  other plugins did not change.
 
 ## [3.0.0] — 2026-12-29
 

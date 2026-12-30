@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use crate::json::{quote, replaced};
+use ferrixd_plugin::json::quote;
 
 /// What ferrixd shows plugins of an end-to-end encrypted message.
 const ENCRYPTED: &str = "[Encrypted message: this client cannot show it]";
@@ -167,15 +167,22 @@ fn html(text: &str) -> String {
 }
 
 fn escaped(text: &str) -> String {
+    // In runs: looking at every character by itself takes ten times as many of
+    // the instructions that a call may have.
     let special = |b: u8| matches!(b, b'&' | b'<' | b'>' | b'"');
-    replaced(text, special, |out, byte| {
-        out.push_str(match byte {
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    while let Some(at) = rest.bytes().position(special) {
+        out.push_str(&rest[..at]);
+        out.push_str(match rest.as_bytes()[at] {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
             _ => "&quot;",
         });
-    })
+        rest = &rest[at + 1..];
+    }
+    out + rest
 }
 
 #[cfg(test)]

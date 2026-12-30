@@ -19,15 +19,15 @@
 //! Settings: `homeserver`, `access_token`, `rooms`, `ignore`, `max_lines`,
 //! `language`, `text_*`. Grants: `http`, `bot`. Needs `[plugins] tick_secs = 1`.
 
-mod host;
 mod irc;
-mod json;
 mod matrix;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 
-use ferrixd_plugin::{self as fx, HttpError, log_at};
+use ferrixd_plugin::json::{self, Reader};
+use ferrixd_plugin::{self as fx, HttpError, HttpRequest, log_at};
 use plugin_common::bot::{self, Call, Command, Place, Who, Words};
 use plugin_common::{
     ACTIONS_PER_CALL, config_list, config_num, fold, is_bot, is_member, shorten, stored, texts,
@@ -35,7 +35,6 @@ use plugin_common::{
 };
 
 use irc::Line;
-use json::Reader;
 use matrix::{Body, Room, Said};
 
 texts! {
@@ -73,6 +72,8 @@ const EVENT_SIZE: usize = 1000;
 const MAX_ANSWER: usize = 40_000;
 /// After one that is longer than this, the rest is for the next tick.
 const LONG_ANSWER: usize = 5000;
+/// How many escapes such as `\n` it may have. Each takes many instructions.
+const MAX_ESCAPES: usize = 2500;
 /// What the bot takes at once.
 const LINES_PER_SAY: usize = 8;
 const MAX_SAY: usize = 4000;
@@ -191,16 +192,16 @@ impl Answer {
         // The number comes at the end, behind what may be too long to read.
         // Inside of texts, the quotes would have a backslash.
         let id = event.rsplit_once("\"id\":").map_or("", |(_, id)| id);
-        let id = Reader::new(id).number() as i32;
+        let id = Reader::new(id).integer() as i32;
         if event.len() > MAX_ANSWER {
             return (id, Self::none(TOO_LARGE));
         }
         let (mut status, mut wait) = (0, 0i64);
-        let (mut error, mut body) = (None, String::new());
-        let mut reader = Reader::new(event);
+        let (mut error, mut body) = (None, Cow::Borrowed(""));
+        let mut reader = Reader::new(event).max_escapes(MAX_ESCAPES);
         reader.object(|key, r| match key {
-            "status" => status = r.number(),
-            "error" => error = Some(r.string()),
+            "status" => status = r.integer(),
+            "error" => error = Some(r.string().into_owned()),
             "body" => body = r.string(),
             "headers" => r.object(|key, r| match key {
                 "retry-after" => wait = r.string().parse().unwrap_or(0),
@@ -793,7 +794,7 @@ impl Bridge {
             };
             // It may have been kicked, or [plugins.bots] does not name it.
             let missing = bot::nick().is_some_and(|bot| !is_member(channel, &bot));
-            if missing && (left < 2 || !fx::bot_join(channel)) || !host::say(channel, &text) {
+            if missing && (left < 2 || !fx::bot_join(channel)) || !fx::bot_send(channel, &text) {
                 break;
             }
             self.lines.drain(..count);
@@ -841,7 +842,15 @@ fn send(request: &Request) -> Result<i32, HttpError> {
     let server = server.trim().trim_end_matches('/');
     let url = format!("{server}/_matrix/client/v3/{}", request.path);
     let token = fx::config_or("access_token", "");
-    host::request(request.method, &url, token.trim(), &request.body)
+    fx::http_request(&HttpRequest {
+        method: request.method,
+        url: &url,
+        headers: &[
+            ("Authorization", &format!("Bearer {}", token.trim())),
+            ("Content-Type", "application/json"),
+        ],
+        body: &request.body,
+    })
 }
 
 // ------------------------------------------------------------------ hooks
@@ -876,10 +885,8 @@ fx::hook!(ferrix_on_message_v2, |ev| {
     });
 });
 
-/// Not with `hook!` or `hook_raw!`: see [`json`].
-#[unsafe(no_mangle)]
-pub extern "C" fn ferrix_on_http_response(ptr: i32, len: i32) -> i32 {
-    let event = host::event(ptr, len);
+// As a text: a tree of the JSON would take too many instructions.
+fx::hook_raw!(ferrix_on_http_response, |event| {
     let (id, answer) = Answer::read(event);
     let now = fx::now_ms();
     bridge(|bridge| {
@@ -888,8 +895,7 @@ pub extern "C" fn ferrix_on_http_response(ptr: i32, len: i32) -> i32 {
             bridge.work(now);
         }
     });
-    0
-}
+});
 
 fx::hook!(ferrix_on_timer, |_ev| bridge(
     |bridge| bridge.work(fx::now_ms())

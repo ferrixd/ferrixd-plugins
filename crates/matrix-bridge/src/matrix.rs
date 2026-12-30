@@ -2,7 +2,9 @@
 
 use plugin_common::shorten;
 
-use crate::json::Reader;
+use ferrixd_plugin::json::Reader;
+
+use crate::MAX_ESCAPES;
 
 /// The server cuts what its bot says after so many bytes.
 const LINE: usize = 400;
@@ -59,14 +61,14 @@ impl Body {
     /// `None` if it is no JSON.
     pub fn read(text: &str) -> Option<Self> {
         let mut body = Self::default();
-        let mut reader = Reader::new(text);
+        let mut reader = Reader::new(text).max_escapes(MAX_ESCAPES);
         reader.object(|key, r| match key {
-            "errcode" => body.errcode = r.string(),
-            "error" => body.error = r.string(),
-            "retry_after_ms" => body.retry_after_ms = r.number(),
-            "user_id" => body.user_id = r.string(),
-            "room_id" => body.room_id = r.string(),
-            "next_batch" => body.next_batch = r.string(),
+            "errcode" => body.errcode = r.string().into_owned(),
+            "error" => body.error = r.string().into_owned(),
+            "retry_after_ms" => body.retry_after_ms = r.integer(),
+            "user_id" => body.user_id = r.string().into_owned(),
+            "room_id" => body.room_id = r.string().into_owned(),
+            "next_batch" => body.next_batch = r.string().into_owned(),
             "rooms" => r.object(|key, r| match key {
                 "join" => r.object(|id, r| body.joined.push(Room::read(id, r))),
                 "leave" => r.object(|id, r| {
@@ -77,7 +79,7 @@ impl Body {
             }),
             _ => r.skip(),
         });
-        reader.is_ok().then_some(body)
+        reader.finish().then_some(body)
     }
 }
 
@@ -94,7 +96,7 @@ impl Room {
             }),
             "timeline" => r.object(|key, r| match key {
                 "events" => r.array(|r| room.timeline.push(Event::read(r))),
-                "limited" => room.limited = r.is_true(),
+                "limited" => room.limited = r.boolean(),
                 _ => r.skip(),
             }),
             _ => r.skip(),
@@ -107,10 +109,10 @@ impl Event {
     fn read(r: &mut Reader) -> Self {
         let mut event = Self::default();
         r.object(|key, r| match key {
-            "type" => event.kind = r.string(),
-            "sender" => event.sender = r.string(),
-            "state_key" => event.state_key = r.string(),
-            "origin_server_ts" => event.sent = r.number(),
+            "type" => event.kind = r.string().into_owned(),
+            "sender" => event.sender = r.string().into_owned(),
+            "state_key" => event.state_key = r.string().into_owned(),
+            "origin_server_ts" => event.sent = r.integer(),
             "content" => event.content = Content::read(r, true),
             _ => r.skip(),
         });
@@ -122,13 +124,13 @@ impl Content {
     fn read(r: &mut Reader, outer: bool) -> Self {
         let mut content = Self::default();
         r.object(|key, r| match key {
-            "displayname" => content.displayname = r.string(),
-            "msgtype" => content.msgtype = r.string(),
-            "body" => content.body = r.string(),
-            "filename" => content.filename = r.string(),
+            "displayname" => content.displayname = r.string().into_owned(),
+            "msgtype" => content.msgtype = r.string().into_owned(),
+            "body" => content.body = r.string().into_owned(),
+            "filename" => content.filename = r.string().into_owned(),
             "m.new_content" if outer => content.new = Some(Box::new(Self::read(r, false))),
             "m.relates_to" => r.object(|key, r| match key {
-                "rel_type" => content.is_edit = r.string() == "m.replace",
+                "rel_type" => content.is_edit = r.string().into_owned() == "m.replace",
                 "m.in_reply_to" => {
                     content.is_reply = true;
                     r.skip();
