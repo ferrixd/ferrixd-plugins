@@ -194,6 +194,13 @@ impl<'a> Reader<'a> {
         number
     }
 
+    pub fn is_true(&mut self) -> bool {
+        self.peek();
+        let yes = self.rest.starts_with("true");
+        self.skip();
+        yes
+    }
+
     /// Go past a value of any kind.
     pub fn skip(&mut self) {
         let mut depth = 0u32;
@@ -312,17 +319,23 @@ mod tests {
     #[test]
     fn values_are_taken_or_skipped() {
         let text = r#" { "a" : [1, -2.5e+3, "x", {"b": null}], "s\u0061": "\"}",
-            "n": -12, "f": 1.5, "t": true, "o": {}, "l": [], "e": "end" } "#;
+            "n": -12, "f": 1.5, "t": true, "o": {}, "l": [], "yes": true, "no": "true", "e": "end" } "#;
         let mut found = Vec::new();
         let mut reader = Reader::new(text);
         reader.object(|key, r| match key {
             "n" | "t" | "f" => found.push(format!("{key}={}", r.number())),
             "sa" | "e" | "o" => found.push(format!("{key}={}", r.string())),
             "l" => r.array(|r| r.skip()),
+            "yes" | "no" => found.push(format!("{key}={}", r.is_true())),
             _ => r.skip(),
         });
         assert!(reader.is_ok());
-        assert_eq!(found, ["sa=\"}", "n=-12", "f=1", "t=0", "o=", "e=end"]);
+        assert_eq!(
+            found,
+            [
+                "sa=\"}", "n=-12", "f=1", "t=0", "o=", "yes=true", "no=false", "e=end"
+            ]
+        );
     }
 
     #[test]

@@ -150,8 +150,11 @@ class Homeserver(ThreadingHTTPServer):
                     name = {"type": "m.room.member", "state_key": "@ada:smoke", "content": {"displayname": "Ada L."}}
                     limit = json.loads(query["filter"])["room"]["timeline"].get("limit", 0)
                     news = self.events[since:][-limit:] if limit else []
-                    room = {"timeline": {"events": news}, "state": {"events": [name]}}
+                    limited = len(news) < len(self.events) - since
+                    room = {"timeline": {"events": news, "limited": limited}, "state": {"events": [name]}}
                     return 200, {"next_batch": str(len(self.events)), "rooms": {"join": {self.ROOM: room}}}
+                case "GET", ["rooms", self.ROOM, "state", "m.room.encryption"]:
+                    return 404, {"errcode": "M_NOT_FOUND"}
                 case "PUT", ["rooms", self.ROOM, "send", "m.room.message", number]:
                     if self.busy:  # once: it has to come again
                         self.busy = False
@@ -343,11 +346,17 @@ def use_matrix(matrix: Homeserver, alice: Client, bob: Client) -> None:
     alice.send("PRIVMSG #lobby :\x01ACTION \x02waves\x02 back\x01")
     if (sent := matrix.wait("* alice waves back"))["formatted_body"] != "* <b>alice</b> <b>waves</b> back":
         raise SystemExit(f"wrong formatting: {sent}")
-    # Many, and then more than it can read: only that is left out.
+    # Many, and then more than it can read: only that is left out, and said if
+    # one after it can be read.
     matrix.say(*[f"{i} " + "word " * 100 for i in range(20)], formatted_body="<b>word</b> " * 50)
-    bob.wait("PRIVMSG #lobby :<Ada L.> 19 word")
-    matrix.say("large", *['"<x>\n' * 5000] * 3, formatted_body="&quot;<br>" * 3000)
+    for i in range(20):
+        bob.wait(f"PRIVMSG #lobby :<Ada L.> {i} word")
+    large = ['"<x>\n' * 5000] * 3
+    matrix.say(*large, formatted_body="&quot;<br>" * 3000)
     matrix.wait_until_read()
+    matrix.say(*large, "small")
+    bob.wait("PRIVMSG #lobby :(Some messages from Matrix are missing here.)")
+    bob.wait("PRIVMSG #lobby :<Ada L.> small")
     matrix.say("cat.jpg", msgtype="m.image")
     bob.wait("PRIVMSG #lobby :<Ada L.> [file: cat.jpg]")
     bob.call("matrix", "matrix")

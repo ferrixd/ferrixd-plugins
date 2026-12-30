@@ -29,6 +29,8 @@ pub struct Body {
 pub struct Room {
     pub id: String,
     pub state: Vec<Event>,
+    /// Whether there were more before those in `timeline`.
+    pub limited: bool,
     pub timeline: Vec<Event>,
 }
 
@@ -81,19 +83,20 @@ impl Body {
 
 impl Room {
     fn read(id: &str, r: &mut Reader) -> Self {
-        let events = |r: &mut Reader, list: &mut Vec<Event>| {
-            r.object(|key, r| match key {
-                "events" => r.array(|r| list.push(Event::read(r))),
-                _ => r.skip(),
-            });
-        };
         let mut room = Self {
             id: id.to_owned(),
             ..Self::default()
         };
         r.object(|key, r| match key {
-            "state" => events(r, &mut room.state),
-            "timeline" => events(r, &mut room.timeline),
+            "state" => r.object(|key, r| match key {
+                "events" => r.array(|r| room.state.push(Event::read(r))),
+                _ => r.skip(),
+            }),
+            "timeline" => r.object(|key, r| match key {
+                "events" => r.array(|r| room.timeline.push(Event::read(r))),
+                "limited" => room.limited = r.is_true(),
+                _ => r.skip(),
+            }),
             _ => r.skip(),
         });
         room
@@ -218,14 +221,25 @@ pub fn clean(text: &str) -> String {
 /// no characters that end the name early, turn the text around or are not to be
 /// seen.
 pub fn name(display: &str, user: &str) -> String {
-    let hidden = |c: char| matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}');
-    let name = clean(&shorten(display, 200)).replace(['<', '>'], "");
-    let name = shorten(name.replace(hidden, "").trim(), MAX_NAME);
-    if !name.is_empty() {
-        return name;
-    }
-    let local = user.trim_start_matches('@');
-    shorten(local.split(':').next().unwrap_or(local), MAX_NAME)
+    let safe = |name: &str| {
+        let name = clean(&shorten(name, 200)).replace(['<', '>'], "");
+        shorten(name.replace(is_hidden, "").trim(), MAX_NAME)
+    };
+    let local = user.trim_start_matches('@').split(':').next();
+    [display, local.unwrap_or_default()]
+        .into_iter()
+        .map(safe)
+        .find(|name| !name.is_empty())
+        .unwrap_or_else(|| "?".to_owned())
+}
+
+/// Characters that show nothing, or change the direction of the text.
+fn is_hidden(c: char) -> bool {
+    matches!(c,
+        '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+        | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+        | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+        | '\u{feff}' | '\u{ffa0}' | '\u{fff0}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// The lines for the channel. Each begins with the name, also where a long one
@@ -356,6 +370,13 @@ mod tests {
         for nothing in ["", " \u{200b}<>"] {
             assert_eq!(name(nothing, "@ada:x"), "ada");
         }
+        for hidden in ["\u{ad}", "\u{61c}", "\u{180e}", "\u{3164}"] {
+            assert_eq!(name(hidden, "@ada:x"), "ada");
+            assert_eq!(name(&format!("b{hidden}ob"), "@x:x"), "bob");
+        }
+        // Old user IDs may hold anything.
+        assert_eq!(name("", "@eve><bob:x"), "evebob");
+        assert_eq!(name("", "@<>:x"), "?");
         assert_eq!(name(&"ü".repeat(99), "@a:x").chars().count(), 32);
     }
 

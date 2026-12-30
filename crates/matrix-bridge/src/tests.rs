@@ -21,6 +21,11 @@ fn step(bridge: &mut Bridge, now: i64, job: Job, with: &Answer) -> Request {
     request
 }
 
+/// The room has no such state.
+fn plain() -> Answer {
+    answer(404, r#"{"errcode":"M_NOT_FOUND"}"#)
+}
+
 /// A bridge that has entered `!a:x` and `!b:x`.
 fn connected() -> Bridge {
     let mut bridge = Bridge {
@@ -38,6 +43,9 @@ fn connected() -> Bridge {
     assert_eq!(request.path, "join/%23a%3Ax");
     let entered = answer(200, r#"{"room_id":"!b:x"}"#);
     step(&mut bridge, NOW, Job::Join(1), &entered);
+    let request = step(&mut bridge, NOW, Job::Look(0), &plain());
+    assert_eq!(request.path, "rooms/%21a%3Ax/state/m.room.encryption");
+    step(&mut bridge, NOW, Job::Look(1), &plain());
     bridge
 }
 
@@ -161,13 +169,78 @@ fn what_fails_is_sent_again_with_the_same_number() {
     step(&mut bridge, NOW + 20_000, Job::Send, &answer(413, "{}"));
     assert_ne!(bridge.next(NOW + 20_000).map(|r| r.job), Some(Job::Send));
 
-    // Not in the room any more: enter it again later.
+    assert!(!bridge.describe("#a").contains("interrupted"));
+}
+
+#[test]
+fn a_room_where_one_may_not_write_is_still_read() {
+    let mut bridge = reading();
     hear(&mut bridge, "#a", "ada", false, "hi");
-    step(&mut bridge, NOW + 20_000, Job::Send, &answer(403, "{}"));
+    step(&mut bridge, NOW, Job::Send, &answer(403, "{}"));
     hear(&mut bridge, "#a", "ada", false, "still here");
-    assert_eq!(bridge.next(NOW + 20_000).map(|r| r.job), Some(Job::Sync));
-    let later = NOW + 20_000 + LONG_WAIT;
-    assert_eq!(bridge.next(later).map(|r| r.job), Some(Job::Join(0)));
+    assert!(bridge.describe("#a").contains("interrupted"));
+
+    // Still in it, as the homeserver says.
+    let entered = answer(200, r#"{"room_id":"!a:x"}"#);
+    step(&mut bridge, NOW, Job::Join(0), &entered);
+    let now = NOW + 1000;
+    let hi = news("!a:x", &message("@ada:x", now, "hi"));
+    let request = step(&mut bridge, now, Job::Sync, &hi);
+    assert!(request.path.contains("%21a%3Ax"));
+    assert_eq!(bridge.next_lines().unwrap().1, "<Ada L.> hi");
+
+    let later = NOW + LONG_WAIT;
+    step(&mut bridge, later, Job::Send, &answer(200, "{}"));
+    assert!(!bridge.describe("#a").contains("interrupted"));
+
+    // Or not: then it is entered again later.
+    hear(&mut bridge, "#a", "ada", false, "hi");
+    step(&mut bridge, later, Job::Send, &answer(403, "{}"));
+    step(&mut bridge, later, Job::Join(0), &answer(403, "{}"));
+    assert_eq!(bridge.next(later).map(|r| r.job), Some(Job::Sync));
+    let again = bridge.next(later + LONG_WAIT).map(|r| r.job);
+    assert_eq!(again, Some(Job::Join(0)));
+}
+
+#[test]
+fn encrypted_rooms_are_refused() {
+    let mut bridge = reading();
+    hear(&mut bridge, "#b", "ada", false, "secret");
+    bridge.links[1].is_plain = false;
+    let megolm = answer(200, r#"{"algorithm":"m.megolm.v1.aes-sha2"}"#);
+    step(&mut bridge, NOW, Job::Look(1), &megolm);
+    assert!(bridge.links[1].id.is_none());
+    let request = bridge.next(NOW + 1000).unwrap();
+    assert_eq!(request.job, Job::Sync);
+    assert!(!request.path.contains("%21b%3Ax"));
+
+    // Somebody turns it on, or claims so: nothing goes there until it is clear.
+    let now = NOW + 1000;
+    for kind in ["m.room.encryption", "m.room.encrypted"] {
+        let event = message("@bot:x", now, "?").replace("m.room.message", kind);
+        bridge.last_sync = 0;
+        step(&mut bridge, now, Job::Sync, &news("!a:x", &event));
+        hear(&mut bridge, "#a", "ada", false, "hi");
+        step(&mut bridge, now, Job::Look(0), &plain());
+        step(&mut bridge, now, Job::Send, &answer(200, "{}"));
+    }
+}
+
+#[test]
+fn a_gap_is_told() {
+    let mut bridge = reading();
+    let mut read = |sent| {
+        let mut answer = news("!a:x", &message("@ada:x", sent, "hi"));
+        answer.body.joined[0].limited = true;
+        bridge.lines.clear();
+        bridge.last_sync = 0;
+        step(&mut bridge, NOW, Job::Sync, &answer);
+        bridge.lines.front().map(|(_, line)| line.clone())
+    };
+    let missing = "(Some messages from Matrix are missing here.)";
+    assert_eq!(read(NOW).as_deref(), Some(missing));
+    // Those before it are not wanted anyway.
+    assert_eq!(read(NOW - MAX_AGE - 1), None);
 }
 
 #[test]
@@ -185,10 +258,7 @@ fn messages_come_to_the_channel() {
         message("@Spam:x", now, "ignored"),
         message("@bob:x", now - MAX_AGE - 1, "long ago"),
         message("@bob:x", now, "hi"),
-        message("@bob:x", now, "?").replace("m.room.message", "m.room.encrypted"),
-        message("@bob:x", now, "?").replace("m.room.message", "m.room.encrypted"),
     ];
-    bridge.news.clear();
     let request = step(
         &mut bridge,
         now,
@@ -199,7 +269,6 @@ fn messages_come_to_the_channel() {
     let (channel, text, count) = bridge.next_lines().unwrap();
     assert_eq!((channel, count), ("#b", 3));
     assert_eq!(text, "<Ada L.> one\n<Ada L.> two\n<bob> hi");
-    assert_eq!(bridge.news.len(), 1, "encrypted, said once");
     assert_eq!(bridge.since, "s2");
 
     // A room that is none of ours.

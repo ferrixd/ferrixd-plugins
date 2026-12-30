@@ -44,6 +44,7 @@ texts! {
     UNLINKED "unlinked" "This channel is not connected with Matrix." "Dieser Kanal ist nicht mit Matrix verbunden."
     FILE "file" "[file: {name}] {text}" "[Datei: {name}] {text}"
     EDITED "edited" "{text} (edited)" "{text} (geändert)"
+    MISSING "missing" "(Some messages from Matrix are missing here.)" "(Hier fehlen einige Nachrichten aus Matrix.)"
     MORE "more" "… ({count} more lines)" "… ({count} weitere Zeilen)"
 }
 
@@ -95,11 +96,24 @@ struct Link {
     room: String,
     /// The ID, once the account is in the room.
     id: Option<String>,
-    /// Not to be entered before.
+    /// Whether the room is known not to be encrypted. Nothing is bridged before.
+    is_plain: bool,
+    /// Ask whether the account is still in the room, although it has an ID.
+    in_doubt: bool,
+    /// Not to be entered or looked at before.
     retry_at: i64,
+    /// Not to be written to before, as the room refused it. 0: it did not.
+    muted_until: i64,
     waiting: VecDeque<Line>,
     /// What the log has said about it. Once is enough.
     said: String,
+}
+
+impl Link {
+    /// The ID if messages may go to and fro.
+    fn ready(&self) -> Option<&str> {
+        self.id.as_deref().filter(|_| self.is_plain)
+    }
 }
 
 /// Waits longer after each failure.
@@ -125,6 +139,8 @@ enum Job {
     WhoAmI,
     /// Enter the room of a link, by its number.
     Join(usize),
+    /// Ask whether it is encrypted.
+    Look(usize),
     Sync,
     Send,
 }
@@ -267,7 +283,10 @@ fn read_links(setting: &str, news: &mut Vec<(fx::Level, String)>) -> Vec<Link> {
             channel,
             room,
             id: None,
+            is_plain: false,
+            in_doubt: false,
             retry_at: 0,
+            muted_until: 0,
             waiting: VecDeque::new(),
             said: String::new(),
         });
@@ -336,7 +355,8 @@ impl Bridge {
             return None;
         }
         let out = |(i, link): (usize, &Link)| {
-            (link.id.is_none() && link.retry_at <= now && !self.is_open(Job::Join(i))).then_some(i)
+            let wanted = link.id.is_none() || link.in_doubt;
+            (wanted && link.retry_at <= now && !self.is_open(Job::Join(i))).then_some(i)
         };
         if let Some(i) = self.links.iter().enumerate().find_map(out) {
             return Some(Request {
@@ -345,6 +365,18 @@ impl Bridge {
                 path: format!("join/{}", quoted(&self.links[i].room)),
                 body: "{}".to_owned(),
             });
+        }
+        for (i, link) in self.links.iter().enumerate() {
+            if let Some(id) = link.id.as_deref().filter(|_| !link.is_plain)
+                && !self.is_open(Job::Look(i))
+            {
+                return Some(Request {
+                    job: Job::Look(i),
+                    method: "GET",
+                    path: format!("rooms/{}/state/m.room.encryption", quoted(id)),
+                    body: String::new(),
+                });
+            }
         }
         self.next_sync(now)
     }
@@ -358,7 +390,7 @@ impl Bridge {
             let count = self.links.len();
             let link = (0..count).map(|i| (self.turn + i) % count).find(|i| {
                 let link = &self.links[*i];
-                link.id.is_some() && !link.waiting.is_empty()
+                link.ready().is_some() && link.muted_until <= now && !link.waiting.is_empty()
             })?;
             self.turn = link + 1;
             let waiting = &mut self.links[link].waiting;
@@ -379,7 +411,7 @@ impl Bridge {
             });
         }
         let sending = self.sending.as_ref()?;
-        let id = self.links[sending.link].id.as_deref()?;
+        let id = self.links[sending.link].ready()?;
         Some(Request {
             job: Job::Send,
             method: "PUT",
@@ -394,14 +426,14 @@ impl Bridge {
 
     /// Wait for news of all rooms.
     fn next_sync(&mut self, now: i64) -> Option<Request> {
-        let entering = |(_, job, _): &(i32, Job, i64)| matches!(job, Job::Join(_) | Job::Sync);
+        let entering = |(_, job, _): &(i32, Job, i64)| !matches!(job, Job::Send);
         if self.open.iter().any(entering) || now - self.last_sync < 1000 {
             return None;
         }
         let ids: Vec<String> = self
             .links
             .iter()
-            .filter_map(|l| Some(json::quote(l.id.as_deref()?)))
+            .filter_map(|l| Some(json::quote(l.ready()?)))
             .collect();
         if ids.is_empty() {
             return None;
@@ -424,7 +456,7 @@ impl Bridge {
             let limit = [20, 20, 4, 4, 1, 1][self.tries as usize];
             (
                 format!(
-                    r#"{{"types":["m.room.message","m.room.encrypted","m.sticker"],"limit":{limit}}}"#
+                    r#"{{"types":["m.room.message","m.sticker","m.room.encryption","m.room.encrypted"],"limit":{limit}}}"#
                 ),
                 // The names of those who wrote something.
                 r#"{"types":["m.room.member"],"lazy_load_members":true,"include_redundant_members":true}"#,
@@ -486,6 +518,7 @@ impl Bridge {
             }
             Job::WhoAmI => self.trouble(job, answer, now, 0),
             Job::Join(link) => self.joined(link, answer, now),
+            Job::Look(link) => self.looked(link, answer, now),
             Job::Send => self.delivered(answer, now),
             Job::Sync => self.synced(answer, now),
         }
@@ -502,6 +535,7 @@ impl Bridge {
             let what = match job {
                 Job::WhoAmI => "the homeserver does not accept us",
                 Job::Join(_) => "cannot enter a room",
+                Job::Look(_) => "cannot ask whether a room is encrypted",
                 Job::Sync => "cannot read from Matrix",
                 Job::Send => "cannot write to Matrix",
             };
@@ -528,13 +562,31 @@ impl Bridge {
         let id = &answer.body.room_id;
         if answer.is_ok() && !id.is_empty() {
             self.reading = Patience::default();
-            self.links[link].id = Some(id.clone());
-            self.links[link].said.clear();
+            let link = &mut self.links[link];
+            link.in_doubt = false;
+            link.id = Some(id.clone());
         } else if answer.is_passing() {
             self.trouble(Job::Join(link), answer, now, 0);
         } else {
             let room = self.links[link].room.clone();
             self.leave(link, now, format!("cannot enter {room}: {}", answer.error));
+        }
+    }
+
+    /// People in an encrypted room rely on it that nobody else reads along.
+    fn looked(&mut self, link: usize, answer: &Answer, now: i64) {
+        let room = &self.links[link].room;
+        if answer.status == 404 && answer.body.errcode == "M_NOT_FOUND" {
+            self.reading = Patience::default();
+            self.links[link].is_plain = true;
+        } else if answer.is_ok() {
+            let why = format!("{room} is encrypted: the bridge cannot be used there");
+            self.leave(link, now, why);
+        } else if answer.is_passing() {
+            self.trouble(Job::Look(link), answer, now, 0);
+        } else {
+            let why = format!("cannot tell if {room} is encrypted: {}", answer.error);
+            self.leave(link, now, why);
         }
     }
 
@@ -548,8 +600,11 @@ impl Bridge {
 
     /// We are not in a room, or no longer. The others go on.
     fn leave(&mut self, link: usize, now: i64, why: String) {
-        self.links[link].id = None;
-        self.links[link].retry_at = now + LONG_WAIT;
+        let left = &mut self.links[link];
+        left.id = None;
+        left.is_plain = false;
+        left.in_doubt = false;
+        left.retry_at = now + LONG_WAIT;
         self.complain(link, why);
         if self.sending.as_ref().is_some_and(|s| s.link == link) {
             self.sending = None;
@@ -559,17 +614,25 @@ impl Bridge {
     fn delivered(&mut self, answer: &Answer, now: i64) {
         if answer.is_ok() {
             self.writing = Patience::default();
-            self.sending = None;
+            if let Some(sending) = self.sending.take() {
+                let link = &mut self.links[sending.link];
+                link.muted_until = 0;
+                link.said.clear();
+            }
         } else if answer.is_passing() {
             self.trouble(Job::Send, answer, now, 0);
         } else if let Some(sending) = self.sending.take() {
-            let room = &self.links[sending.link].room;
-            let why = format!("{room} does not take a message: {}", answer.error);
+            self.writing = Patience::default();
+            let link = &mut self.links[sending.link];
             if answer.status == 403 {
-                self.leave(sending.link, now, why);
-            } else {
-                self.complain(sending.link, why);
+                // Not allowed to write, or no longer there: then the answer to
+                // another JOIN tells. Until then, go on reading.
+                link.muted_until = now + LONG_WAIT;
+                link.in_doubt = true;
+                link.retry_at = now;
             }
+            let why = format!("{} does not take a message: {}", link.room, answer.error);
+            self.complain(sending.link, why);
         }
     }
 
@@ -635,19 +698,25 @@ impl Bridge {
             let name = matrix::name(&event.content.displayname, &event.state_key);
             self.names.insert(event.state_key.clone(), name);
         }
+        // Fine if the first is so old that those before it would not be shown.
+        let oldest = room.timeline.first().map_or(0, |event| event.sent);
+        if room.limited && now - oldest <= MAX_AGE {
+            self.put(link, MISSING.get());
+        }
         for event in &room.timeline {
             let sender = event.sender.as_str();
+            if event.kind.starts_with("m.room.encrypt") {
+                // Anybody can claim that: ask the homeserver.
+                self.links[link].is_plain = false;
+                continue;
+            }
             if self.user.as_deref() == Some(sender)
                 || self.ignore.contains(&sender.to_ascii_lowercase())
                 || now - event.sent > MAX_AGE
             {
                 continue;
             }
-            if event.kind == "m.room.encrypted" {
-                let room = &self.links[link].room;
-                let text = format!("{room} is encrypted: the bridge cannot read it");
-                self.complain(link, text);
-            } else if let Some(said) = Said::read(event) {
+            if let Some(said) = Said::read(event) {
                 let name = match self.names.get(sender) {
                     Some(name) => name.clone(),
                     None => matrix::name("", sender),
@@ -667,13 +736,17 @@ impl Bridge {
             text = EDITED.fill(&[("text", &text)]);
         }
         let more = |count: usize| MORE.fill(&[("count", &count.to_string())]);
-        let channel = &self.links[link].channel;
         for line in matrix::lines(name, said.action, &text, self.max_lines, more) {
-            if self.lines.len() == MAX_LINES_WAITING {
-                self.lines.pop_front();
-            }
-            self.lines.push_back((channel.clone(), line));
+            self.put(link, line);
         }
+    }
+
+    fn put(&mut self, link: usize, line: String) {
+        if self.lines.len() == MAX_LINES_WAITING {
+            self.lines.pop_front();
+        }
+        self.lines
+            .push_back((self.links[link].channel.clone(), line));
     }
 
     // --------------------------------------------------------------- IRC
@@ -753,7 +826,10 @@ impl Bridge {
         let Some(link) = self.links.iter().find(|l| l.channel == channel) else {
             return UNLINKED.get();
         };
-        let works = link.id.is_some() && self.reading.step == 0 && self.writing.step == 0;
+        let works = link.ready().is_some()
+            && link.muted_until == 0
+            && self.reading.step == 0
+            && self.writing.step == 0;
         let text = if works { LINKED } else { WAITING };
         text.fill(&[("channel", &link.channel), ("room", &link.room)])
     }
